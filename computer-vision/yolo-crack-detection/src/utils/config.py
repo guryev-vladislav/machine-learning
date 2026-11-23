@@ -81,6 +81,7 @@ class Config:
         self.IOU_THRESHOLD = inference.get('iou_threshold', 0.5)
         self.DRAW_CONFIDENT = inference.get('draw_confident', True)
         self.OUTPUT_VIDEO_FPS = inference.get('output_video_fps', 20)
+        self.PIXELS_TO_MM_SCALE = inference.get('pixels_to_mm_scale', None)
 
     def _resolve_path(self, path_str):
         path = Path(path_str)

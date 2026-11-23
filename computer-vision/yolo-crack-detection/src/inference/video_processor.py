@@ -83,6 +83,8 @@ class VideoProcessor:
         yolo_candidates = 0
         verified_cracks = 0
         rejected_candidates = 0
+        total_crack_pixels = 0
+        crack_pixel_counts = []
         processing_started = time.perf_counter()
 
         pbar = tqdm(total=total_frames, desc='Processing frames', leave=False)
@@ -106,13 +108,17 @@ class VideoProcessor:
                         yolo_candidates += 1
                         roi_mask = np.full(frame.shape[:2], 255, dtype=np.uint8)
                         mechanics_result = self.mechanics_validator.evaluate(frame, roi_mask)
+                        geometry_result = self.mechanics_validator.analyze_geometry(roi_mask)
                         is_verified = mechanics_result['verified']
                         if is_verified:
                             verified_cracks += 1
+                            total_crack_pixels += geometry_result['pixel_count']
+                            crack_pixel_counts.append(geometry_result['pixel_count'])
                         else:
                             rejected_candidates += 1
                     else:
                         is_verified = False
+                        geometry_result = {}
 
                     if is_verified:
                         crack_frames.append(frame_count)
@@ -125,6 +131,7 @@ class VideoProcessor:
                             is_crack=is_crack,
                             confidence=confidence,
                             mechanics_result=mechanics_result,
+                            geometry_result=geometry_result,
                         )
 
                 writer.write(frame)
@@ -146,6 +153,11 @@ class VideoProcessor:
         logger.info(f'  YOLO candidates: {yolo_candidates}')
         logger.info(f'  Verified cracks: {verified_cracks}')
         logger.info(f'  Rejected by mechanics: {rejected_candidates}')
+        if crack_pixel_counts:
+            avg_pixels = int(np.mean(crack_pixel_counts))
+            min_pixels = min(crack_pixel_counts)
+            max_pixels = max(crack_pixel_counts)
+            logger.info(f'  Crack pixels - total: {total_crack_pixels}, avg: {avg_pixels}, min: {min_pixels}, max: {max_pixels}')
 
         self._save_report(
             output_path,
@@ -157,11 +169,13 @@ class VideoProcessor:
             yolo_candidates=yolo_candidates,
             verified_cracks=verified_cracks,
             rejected_candidates=rejected_candidates,
+            total_crack_pixels=total_crack_pixels,
+            crack_pixel_counts=crack_pixel_counts,
         )
 
         return output_path
 
-    def _draw_result(self, frame, is_crack, confidence, mechanics_result=None):
+    def _draw_result(self, frame, is_crack, confidence, mechanics_result=None, geometry_result=None):
         h, w = frame.shape[:2]
         verified = bool(mechanics_result and mechanics_result['verified'])
         if verified:
@@ -181,9 +195,14 @@ class VideoProcessor:
             if mechanics_result
             else ''
         )
+        pixel_info = (
+            f', pixels={geometry_result["pixel_count"]}'
+            if geometry_result and geometry_result.get('pixel_count', 0) > 0
+            else ''
+        )
         cv2.putText(
             frame,
-            f'{label} (yolo={confidence:.2f}{score})',
+            f'{label} (yolo={confidence:.2f}{score}{pixel_info})',
             (10, 50),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.65,
@@ -204,6 +223,8 @@ class VideoProcessor:
         yolo_candidates=0,
         verified_cracks=0,
         rejected_candidates=0,
+        total_crack_pixels=0,
+        crack_pixel_counts=None,
     ):
         video_path = Path(video_path)
         report_path = video_path.with_name(f'{video_path.stem}_report.txt')
@@ -231,6 +252,15 @@ class VideoProcessor:
                 if len(crack_frames) > 100:
                     f.write(f'  ... and {len(crack_frames) - 100} more\n')
 
+            f.write('\nCrack Geometry Analysis:\n')
+            f.write(f'  Total crack pixels: {total_crack_pixels}\n')
+            if crack_pixel_counts:
+                avg_pixels = int(np.mean(crack_pixel_counts))
+                min_pixels = min(crack_pixel_counts)
+                max_pixels = max(crack_pixel_counts)
+                f.write(f'  Verified crack frames: {len(crack_pixel_counts)}\n')
+                f.write(f'  Pixels - avg: {avg_pixels}, min: {min_pixels}, max: {max_pixels}\n')
+
         report = {
             'video': video_path.name,
             'total_frames': total_frames,
@@ -241,6 +271,13 @@ class VideoProcessor:
             'verified_cracks': verified_cracks,
             'rejected_by_mechanics': rejected_candidates,
             'verified_frame_ratio': (verified_cracks / total_frames if total_frames else 0.0),
+            'crack_geometry': {
+                'total_pixels': total_crack_pixels,
+                'verified_frames_with_pixels': len(crack_pixel_counts) if crack_pixel_counts else 0,
+                'avg_pixels_per_frame': int(np.mean(crack_pixel_counts)) if crack_pixel_counts else 0,
+                'min_pixels': min(crack_pixel_counts) if crack_pixel_counts else 0,
+                'max_pixels': max(crack_pixel_counts) if crack_pixel_counts else 0,
+            },
         }
         with json_report_path.open('w', encoding='utf-8') as file:
             json.dump(report, file, indent=2)

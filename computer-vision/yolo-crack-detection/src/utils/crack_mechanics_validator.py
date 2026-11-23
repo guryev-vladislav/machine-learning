@@ -172,6 +172,53 @@ class ConcreteCrackMechanicsValidator:
             'passed': score >= self.min_profile_score,
         }
 
+    def analyze_geometry(self, roi_mask: np.ndarray) -> Dict[str, Any]:
+        """Compute quantitative geometry metrics from a binary crack mask.
+
+        Returns pixel count, bounding box, aspect ratio, average width,
+        perimeter, and compactness. All values are in pixel units.
+        """
+        mask = self._as_binary_mask(roi_mask)
+
+        if cv2.countNonZero(mask) == 0:
+            return {
+                'pixel_count': 0,
+                'bounding_box': (0, 0, 0, 0),
+                'aspect_ratio': 0.0,
+                'average_width': 0.0,
+                'perimeter': 0.0,
+                'compactness': 0.0,
+            }
+
+        area = float(cv2.countNonZero(mask))
+        contour, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        contour = max(contour, key=cv2.contourArea)
+
+        x, y, bw, bh = cv2.boundingRect(contour)
+        aspect_ratio = bw / bh if bh > 0 else 0.0
+
+        perimeter = cv2.arcLength(contour, closed=True)
+        compactness = (4.0 * np.pi * area) / (perimeter * perimeter) if perimeter > 0 else 0.0
+
+        # Average width via distance transform
+        dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+        # Sample distances at mask pixel locations for accurate average width
+        pixel_locs = np.column_stack(np.where(mask > 0))
+        if pixel_locs.shape[0] > 0:
+            sample_distances = dist[pixel_locs[:, 0], pixel_locs[:, 1]]
+            avg_width = float(np.mean(sample_distances) * 2.0)
+        else:
+            avg_width = 0.0
+
+        return {
+            'pixel_count': int(area),
+            'bounding_box': (x, y, bw, bh),
+            'aspect_ratio': float(aspect_ratio),
+            'average_width': round(avg_width, 2),
+            'perimeter': round(perimeter, 2),
+            'compactness': round(compactness, 4),
+        }
+
     def evaluate(self, roi_crop: np.ndarray, roi_mask: np.ndarray) -> Dict[str, Any]:
         """Combine geometry, substrate texture, and cross-section evidence.
 
