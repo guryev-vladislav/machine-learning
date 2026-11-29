@@ -28,6 +28,12 @@ from src.utils.logging_setup import get_logger, shutdown_logging
 
 logger = get_logger(__name__)
 
+_MECHANICS_CONFIG_KEYS = {
+    'min_substrate_entropy': 'MIN_SUBSTRATE_ENTROPY',
+    'min_gabor_energy': 'MIN_GABOR_ENERGY',
+    'max_directional_anisotropy': 'MAX_DIRECTIONAL_ANISOTROPY',
+}
+
 
 def _prediction_class_name(prediction):
     class_index = int(prediction.probs.top1)
@@ -94,6 +100,22 @@ def _run_output_root(model_path, default_root=None):
     return Path(default_root) if default_root is not None else model_path.parent
 
 
+def _evaluation_output_dir(outputs_root, split, timestamp):
+    evaluation_name = (
+        f'evaluation_{timestamp}' if split == 'test'
+        else f'evaluation_{split}_{timestamp}'
+    )
+    return Path(outputs_root) / evaluation_name
+
+
+def _apply_mechanics_overrides(config, overrides):
+    unknown = set(overrides) - _MECHANICS_CONFIG_KEYS.keys()
+    if unknown:
+        raise ValueError(f'Unknown mechanics settings: {sorted(unknown)}')
+    for key, value in overrides.items():
+        setattr(config, _MECHANICS_CONFIG_KEYS[key], value)
+
+
 def _save_evaluation_artifacts(
     output_dir,
     model_path,
@@ -105,6 +127,7 @@ def _save_evaluation_artifacts(
     pipeline_metrics,
     predictions,
     evaluation_settings,
+    evaluation_split='test',
 ):
     from src.utils.metrics import plot_confusion_matrix
     from src.utils.visualizer import plot_evaluation_metrics, plot_material_verdicts
@@ -117,6 +140,7 @@ def _save_evaluation_artifacts(
         'evaluated_at': datetime.now().isoformat(),
         'model': str(Path(model_path).resolve()),
         'dataset': str(Path(dataset_root).resolve()),
+        'split': evaluation_split,
         'settings': evaluation_settings,
         'categories': category_metrics,
         'overall_yolo': overall_metrics,
@@ -141,6 +165,11 @@ def _save_evaluation_artifacts(
         'material_verdict',
         'mechanics_verified',
         'final_concrete_crack',
+        'crack_plausible',
+        'substrate_sample_count',
+        'substrate_entropy',
+        'gabor_energy',
+        'directional_anisotropy',
     )
     with prediction_path.open('w', encoding='utf-8', newline='') as file:
         writer = csv.DictWriter(file, fieldnames=fields)
@@ -191,6 +220,7 @@ def _save_evaluation_artifacts(
         f'- Evaluated: {report_data["evaluated_at"]}',
         f'- Model: `{report_data["model"]}`',
         f'- Dataset: `{report_data["dataset"]}`',
+        f'- Split: `{evaluation_split}`',
         f'- Prediction settings: `{json.dumps(evaluation_settings, ensure_ascii=False)}`',
         '',
         '## YOLO crack classification',
@@ -244,11 +274,23 @@ def _save_evaluation_artifacts(
             '',
             '![End-to-end confusion matrix](plots/pipeline_confusion_matrix.png)',
             '',
-            'The mechanics anisotropy threshold was adjusted after inspecting this holdout in '
-            'the prior experiment. Treat these material-layer results as exploratory, not as an '
-            'independent final estimate.',
         ]
     )
+    if evaluation_split == 'validation':
+        report_lines.extend(
+            [
+                'This validation split may be used to tune mechanics thresholds. Its results '
+                'are not an independent final estimate; keep the test split untouched.',
+            ]
+        )
+    else:
+        report_lines.extend(
+            [
+                'The mechanics anisotropy threshold was adjusted after inspecting this holdout '
+                'in the prior experiment. Treat these material-layer results as exploratory, '
+                'not as an independent final estimate.',
+            ]
+        )
     (output_dir / 'evaluation_report.md').write_text(
         '\n'.join(report_lines) + '\n',
         encoding='utf-8',
@@ -256,13 +298,22 @@ def _save_evaluation_artifacts(
     logger.info(f'Evaluation report saved to {output_dir}')
 
 
-def evaluate_model(model_path, dataset_root, output_dir=None):
-    """Run evaluation on test categories.
+def evaluate_model(
+    model_path,
+    dataset_root,
+    output_dir=None,
+    split='test',
+    mechanics_overrides=None,
+):
+    """Run evaluation on material-labeled validation or test categories.
 
     Metrics per material:
     - Recall (crack): TP / (TP + FN) — насколько хорошо находит трещины
     - Precision (no_crack): TN / (TN + FP) — насколько хорошо пропускает без трещин
     """
+    if split not in {'validation', 'test'}:
+        raise ValueError(f'Unsupported evaluation split: {split}')
+
     try:
         from ultralytics import YOLO
         from src.utils.config import Config
@@ -288,19 +339,20 @@ def evaluate_model(model_path, dataset_root, output_dir=None):
         config.MAX_DIRECTIONAL_ANISOTROPY = mechanics.get(
             'max_directional_anisotropy', config.MAX_DIRECTIONAL_ANISOTROPY
         )
+    _apply_mechanics_overrides(config, mechanics_overrides or {})
     mechanics_validator = ConcreteCrackMechanicsValidator(
         min_substrate_entropy=config.MIN_SUBSTRATE_ENTROPY,
         min_gabor_energy=config.MIN_GABOR_ENERGY,
         max_directional_anisotropy=config.MAX_DIRECTIONAL_ANISOTROPY,
     )
 
-    test_dir = Path(dataset_root) / 'test'
-    if not test_dir.is_dir():
-        raise FileNotFoundError(f'Test directory not found: {test_dir}')
+    split_dir = Path(dataset_root) / split
+    if not split_dir.is_dir():
+        raise FileNotFoundError(f'{split.title()} directory not found: {split_dir}')
 
-    categories = sorted(path for path in test_dir.iterdir() if path.is_dir())
+    categories = sorted(path for path in split_dir.iterdir() if path.is_dir())
     if not categories:
-        raise ValueError(f'No test categories found in {test_dir}')
+        raise ValueError(f'No categories found in {split_dir}')
 
     category_metrics = {}
     material_metrics_by_category = {}
@@ -352,6 +404,7 @@ def evaluate_model(model_path, dataset_root, output_dir=None):
 
             mechanics_result = None
             verdict = 'not_evaluated'
+            substrate = None
             if predicted_class == 'crack':
                 image = prediction.orig_img
                 if image is None:
@@ -359,6 +412,7 @@ def evaluate_model(model_path, dataset_root, output_dir=None):
                 candidate_mask = mechanics_validator.extract_candidate_mask(image)
                 mechanics_result = mechanics_validator.evaluate(image, candidate_mask)
                 verdict = mechanics_result['material_verdict']
+                substrate = mechanics_result['metrics']['substrate_texture']
                 if expected_material is not None:
                     material_counts['tested'] += 1
                     material_counts[verdict] += 1
@@ -393,6 +447,21 @@ def evaluate_model(model_path, dataset_root, output_dir=None):
                         bool(mechanics_result['verified']) if mechanics_result else ''
                     ),
                     'final_concrete_crack': final_prediction,
+                    'crack_plausible': (
+                        bool(mechanics_result['crack_plausible'])
+                        if mechanics_result else ''
+                    ),
+                    'substrate_sample_count': substrate['sample_count'] if substrate else '',
+                    'substrate_entropy': (
+                        substrate['glcm']['entropy'] if substrate else ''
+                    ),
+                    'gabor_energy': (
+                        substrate['gabor']['total_energy'] if substrate else ''
+                    ),
+                    'directional_anisotropy': (
+                        substrate['gabor']['directional_anisotropy']
+                        if substrate else ''
+                    ),
                 }
             )
 
@@ -412,7 +481,7 @@ def evaluate_model(model_path, dataset_root, output_dir=None):
             material_metrics_by_category[category] = material_counts
 
     if not predictions_csv:
-        raise ValueError(f'No supported images were evaluated in {test_dir}')
+        raise ValueError(f'No supported images were evaluated in {split_dir}')
 
     overall_counts = {
         key: sum(values[key] for values in category_metrics.values())
@@ -435,10 +504,13 @@ def evaluate_model(model_path, dataset_root, output_dir=None):
     }
     pipeline_metrics = _metrics_from_counts(**pipeline_counts)
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-    output_dir = Path(output_dir) if output_dir else (
-        run_root / f'evaluation_{timestamp}'
+    output_dir = (
+        Path(output_dir)
+        if output_dir
+        else _evaluation_output_dir(config.OUTPUTS_PATH, split, timestamp)
     )
     evaluation_settings = {
+        'split': split,
         'confidence_threshold': 0.5,
         'image_size': 416,
         'batch_size': 4,
@@ -459,6 +531,7 @@ def evaluate_model(model_path, dataset_root, output_dir=None):
         pipeline_metrics=pipeline_metrics,
         predictions=predictions_csv,
         evaluation_settings=evaluation_settings,
+        evaluation_split=split,
     )
 
     logger.info(
@@ -490,8 +563,17 @@ def main():
         '--output-dir',
         type=str,
         default=None,
-        help='Directory for evaluation report files (default: timestamped folder beside run)',
+        help='Directory for evaluation report files (default: timestamped folder under outputs/)',
     )
+    parser.add_argument(
+        '--split',
+        choices=('validation', 'test'),
+        default='test',
+        help='Material evaluation split; use validation for threshold tuning (default: test)',
+    )
+    parser.add_argument('--min-substrate-entropy', type=float, default=None)
+    parser.add_argument('--min-gabor-energy', type=float, default=None)
+    parser.add_argument('--max-directional-anisotropy', type=float, default=None)
     args = parser.parse_args()
 
     model_path = Path(args.model)
@@ -499,7 +581,22 @@ def main():
         raise FileNotFoundError(f'Model not found: {model_path}')
 
     try:
-        evaluate_model(args.model, args.dataset, output_dir=args.output_dir)
+        mechanics_overrides = {
+            key: value
+            for key, value in (
+                ('min_substrate_entropy', args.min_substrate_entropy),
+                ('min_gabor_energy', args.min_gabor_energy),
+                ('max_directional_anisotropy', args.max_directional_anisotropy),
+            )
+            if value is not None
+        }
+        evaluate_model(
+            args.model,
+            args.dataset,
+            output_dir=args.output_dir,
+            split=args.split,
+            mechanics_overrides=mechanics_overrides,
+        )
     finally:
         shutdown_logging()
 

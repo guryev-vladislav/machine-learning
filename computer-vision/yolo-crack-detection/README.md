@@ -18,15 +18,34 @@ The YOLO classifier does not produce segmentation masks. The second stage create
 The dataset converter downloads SDNET2018, DeepCrack, and the Kaggle wood-surface-defects dataset, then creates:
 
 - `data/dataset/{train,val}/{crack,no_crack}` for binary YOLO training. Concrete cracks, wood images annotated as `Crack`/`Knot_with_Crack`, SDNET non-cracks, and wood images without those crack labels are included. DeepCrack label masks are not used as classifier images.
-- `data/material_eval/test/{no_crack,concrete_crack,wood_crack}` as a material-labeled holdout excluded from training.
+- `data/material_eval/validation/{no_crack,concrete_crack,wood_crack}` for tuning the mechanics layer. These images are excluded from YOLO weight fitting and disjoint from test sources.
+- `data/material_eval/test/{no_crack,concrete_crack,wood_crack}` as a material-labeled holdout excluded from training and threshold tuning.
 
 ```bash
 python -m src.data_preparation.dataset_converter
 python main.py --skip-prepare-data --run-name combined-baseline
 python evaluate.py \
   --model outputs/combined-baseline_<timestamp>/best_model.pt \
-  --dataset data/material_eval
+  --dataset data/material_eval \
+  --split validation \
+  --min-substrate-entropy 2.0 \
+  --min-gabor-energy 0.025 \
+  --max-directional-anisotropy 0.25
 ```
+
+Use `--split test` for a final descriptive evaluation. Do not select thresholds from
+test results. Validation reports include the per-positive substrate entropy, Gabor
+energy, and directional anisotropy used by the mechanics layer.
+
+The configured mechanics thresholds (`entropy=2.0`, Gabor energy `0.025`, and
+anisotropy `0.25`) were selected using validation results from an earlier 3-epoch
+smoke model and were not retuned for the 50-epoch production model. On the
+production model's validation evaluation, decisive material accuracy for concrete
+crack candidates was 95.6% at 52.2% coverage; 47.8% of YOLO-positive concrete
+crack images remained uncertain. End-to-end concrete-crack recall was 36.2%, with
+96.7% specificity. These are validation results, not an independent test
+estimate. Keep the test split untouched while improving or tuning the mechanics
+layer.
 
 Every `main.py`/`train.py` launch creates its own `outputs/<run-name>_<timestamp>/`
 directory. Ultralytics training files are written directly into that run instead of a
@@ -35,29 +54,34 @@ shared top-level `runs/` directory. The best checkpoint is stored once as
 the last checkpoint for resuming.
 
 ```text
-outputs/<run>/
-  best_model.pt
-  metrics.json
-  classification_metrics.json
-  run_manifest.json
-  reports/training_report.md
-  plots/
-    class_distribution.png
-    training_curves.png
-    validation_metrics.png
-  training/
-    args.yaml
-    results.csv
-    weights/last.pt
+outputs/
+  <training-run>/
+    best_model.pt
+    metrics.json
+    run_manifest.json
+    reports/training_report.md
+    plots/
+      class_distribution.png
+      training_curves.png
+      validation_metrics.png
+      training_confusion_matrix.png
+      training_confusion_matrix_normalized.png
+    training/
+      args.yaml
+      results.csv
+      weights/last.pt
   evaluation_<timestamp>/
     evaluation_metrics.json
     evaluation_report.md
     predictions.csv
     plots/
+  evaluation_validation_<timestamp>/
+    ...
 ```
 
-`evaluate.py` defaults to a new timestamped evaluation folder next to the run's
-`best_model.pt`. Pass `--output-dir` to choose another location. Each evaluation saves
+`evaluate.py` defaults to a new timestamped evaluation folder directly under
+`outputs/`, separate from the model's training-run folder. Pass `--output-dir` to
+choose another location. Each evaluation saves
 per-image predictions, JSON metrics, a Markdown report, confusion matrices, category
 metric charts, and material-verdict coverage/uncertainty charts. Repeated evaluations
 are kept separately rather than overwriting earlier results.
@@ -127,7 +151,7 @@ python evaluate.py \
   --dataset data/material_eval
 ```
 
-Per-category metrics on held-out test sets: TP, FP, TN, FN, Recall, Precision, Specificity, Accuracy. The material-labeled holdout also reports GLCM/Gabor verdict accuracy among decisive results, decision coverage, uncertainty rate, and the end-to-end concrete-crack decision. The report and machine-readable data are saved under the run's timestamped `evaluation_*/` directory.
+Per-category metrics on the selected split: TP, FP, TN, FN, Recall, Precision, Specificity, Accuracy. The material-labeled set also reports GLCM/Gabor verdict accuracy among decisive results, decision coverage, uncertainty rate, and the end-to-end concrete-crack decision. Reports and machine-readable data are saved in a timestamped `outputs/evaluation_*/` folder. Validation can guide threshold tuning; test must remain untouched until decisions are final.
 
 ## Project Structure
 
@@ -184,6 +208,68 @@ Deterministic second-stage checks applied to YOLO crack candidates:
 | Substrate material cue | GLCM entropy/contrast and Gabor orientation anisotropy | configured in `mechanics` |
 
 The material verdict is `concrete_like`, `non_concrete_like`, or `uncertain`. A frame is verified as a concrete-like crack only when the crack checks pass and the adjacent texture supports the concrete-like heuristic. Thresholds are configurable in `configs/train_config.yaml`.
+
+## Improving the Classical Mechanics Layer
+
+The current YOLO model is an image classifier, not a segmenter. The mechanics
+validator creates its own candidate crack mask with adaptive thresholding and
+morphological filtering. A binary mask can support crack-shape measurements, but
+cannot identify the substrate by itself: material cues must be measured from
+pixels in the original image, such as the texture ring around the candidate.
+
+The following plan keeps the second stage deterministic and avoids a neural
+material classifier:
+
+1. **Keep a reproducible baseline.** Record the current thresholds, per-image
+   feature values, material verdicts, and evaluation metrics. Confirm all
+   material labels and group splits by source image (and by video/subject where
+   available) to prevent near-duplicate leakage.
+2. **Improve candidate geometry features.** Starting from the candidate mask,
+   evaluate skeleton length, width from a distance transform, width variation,
+   compactness, elongation, branch count, and tortuosity. Use these as
+   crack-plausibility checks, not as proof of concrete.
+3. **Measure substrate texture from the source pixels.** Exclude the candidate
+   pixels and compare a local ring and a wider surrounding patch. Evaluate
+   GLCM contrast/homogeneity/entropy, LBP histograms, and multi-orientation
+   Gabor energy and anisotropy; check whether simple color and illumination
+   normalization improves stability. The mask should select the region, while
+   texture/color values come from the original frame.
+4. **Calibrate transparent rules on validation only.** Compare individual
+   features and small combinations, set thresholds to an explicit target
+   (for example, minimum decisive accuracy at a reported coverage), and reserve
+   an uncertainty band for ambiguous cases. Include hard negatives such as
+   wood cracks, knots, asphalt, stone, shadows, and joints when labels are
+   available. Do not tune against the test split.
+5. **Run ablations and robustness checks.** Compare the existing rule, geometry
+   only, texture only, and geometry-plus-texture on the same validation
+   examples. Report decisive accuracy together with coverage and uncertainty,
+   plus end-to-end concrete-crack recall, specificity, and wood rejection.
+   Repeat across source groups, lighting, image scale, and camera conditions.
+6. **Freeze the method before final evaluation.** Select the rule and thresholds
+   using validation, document the selected operating point and limitations, then
+   evaluate once on the untouched test split.
+
+These papers motivate parts of this plan; they do not establish that the current
+features or thresholds will distinguish concrete from wood in this dataset:
+
+- Medina et al., [“Crack Detection in Concrete Tunnels Using a Gabor Filter
+  Invariant to Rotation”](https://pmc.ncbi.nlm.nih.gov/articles/PMC5539543/),
+  *Sensors*, 2017, 17(7), 1670. Uses rotation-invariant Gabor filtering for
+  concrete crack pixel detection and reports 95.27% balanced accuracy on its
+  tunnel dataset. This supports oriented texture filters for crack detection,
+  not cross-material classification.
+- [“Automatic recognition system for concrete cracks with support vector
+  machine based on crack features”](https://www.nature.com/articles/s41598-024-71075-1),
+  *Scientific Reports*, 2024. Examines handcrafted crack-shape features,
+  including compactness and occupancy-related features. This supports testing
+  mask geometry descriptors; it is not evidence that mask shape alone identifies
+  concrete.
+- [“Identifying Wood Based on Near-Infrared Spectra and Four Gray-Level
+  Co-Occurrence Matrix Texture Features”](https://www.mdpi.com/1999-4907/12/11/1527),
+  *Forests*, 2021, 12(11), 1527. Combines GLCM texture features with
+  near-infrared spectra for wood-species identification. This motivates
+  evaluating texture descriptors, but its NIR/species task differs from
+  classifying visible-light concrete versus wood.
 
 ## Scope
 

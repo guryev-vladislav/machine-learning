@@ -82,6 +82,11 @@ class DatasetConverterTests(unittest.TestCase):
             self.assertEqual(len(splits['test']), 4)
             self.assertFalse(set(splits['train']) & set(splits['val']))
             self.assertFalse(set(splits['train']) & set(splits['test']))
+            self.assertFalse(set(splits['val']) & set(splits['test']))
+            self.assertEqual(
+                set(splits['train'] + splits['val'] + splits['test']),
+                set(paths),
+            )
 
 
 if __name__ == '__main__':

@@ -72,8 +72,6 @@ def generate_metrics_report(config, results, detector=None):
         metrics['classification'] = classification_metrics(
             y_true, y_scores=y_scores, y_pred=y_pred, threshold=config.CONF_THRESHOLD
         )
-        with open(config.OUTPUTS_PATH / 'classification_metrics.json', 'w', encoding='utf-8') as f:
-            json.dump(metrics['classification'], f, indent=2)
         plot_comprehensive_report(
             metrics['classification'],
             save_path=config.OUTPUTS_PATH / 'plots' / 'validation_metrics.png',
@@ -129,7 +127,9 @@ def generate_metrics_report(config, results, detector=None):
                 f'| F1 | {validation_metrics["f1"]:.3f} |',
                 f'| ROC AUC | {validation_metrics["roc_auc"]:.3f} |',
                 '',
-                'Validation is used during model development; use the separate test set for final claims.',
+                'Validation is used during model development. The material test holdout was '
+                'inspected during earlier mechanics threshold tuning, so treat end-to-end '
+                'test results as exploratory.',
                 '',
                 '![Validation metrics](../plots/validation_metrics.png)',
             ]
@@ -350,7 +350,7 @@ def main():
         logger.info('Training completed!')
         logger.info('=' * 60)
 
-        metrics = generate_metrics_report(config, results, detector=detector)
+        generate_metrics_report(config, results, detector=detector)
 
         training_dir = Path(
             getattr(results, 'save_dir', config.OUTPUTS_PATH / 'training')
@@ -363,12 +363,7 @@ def main():
         else:
             detector.save_model(model_path)
 
-        run_manifest.update(
-            {
-                'training_dir': str(training_dir),
-                'metrics': metrics,
-            }
-        )
+        run_manifest['training_dir'] = str(training_dir)
         with manifest_path.open('w', encoding='utf-8') as file:
             json.dump(run_manifest, file, indent=2, ensure_ascii=False)
 

@@ -120,6 +120,25 @@ class DatasetConverter:
             )
             logger.info(f'Material holdout {category}: {len(images)} images')
 
+        material_validation_images = {
+            'no_crack': (
+                concrete_no_crack_parts['val'] + wood_no_crack_parts['val']
+            ),
+            'concrete_crack': (
+                concrete_crack_parts['val'] + deepcrack_train_parts['val']
+            ),
+            'wood_crack': wood_crack_parts['val'],
+        }
+        for category, images in material_validation_images.items():
+            if not images:
+                raise ValueError(f'No material validation images found for {category}')
+            self._copy_images(
+                images,
+                self.config.MATERIAL_EVAL_PATH / 'validation' / category,
+                f'validation-{category}',
+            )
+            logger.info(f'Material validation {category}: {len(images)} images')
+
         logger.info('YOLO training set and material evaluation set created.')
 
     def _ensure_output_is_empty(self, output_path):
@@ -260,20 +279,26 @@ class DatasetConverter:
                 f'{counts[split]["no_crack"]} no-crack'
             )
 
-        material_test = {}
-        for category in ('no_crack', 'concrete_crack', 'wood_crack'):
-            category_dir = self.config.MATERIAL_EVAL_PATH / 'test' / category
-            material_test[category] = sum(
-                1 for path in category_dir.iterdir() if path.is_file()
-            ) if category_dir.exists() else 0
-            logger.info(f'Material test {category}: {material_test[category]} images')
+        material_splits = {}
+        for split in ('validation', 'test'):
+            material_splits[split] = {}
+            for category in ('no_crack', 'concrete_crack', 'wood_crack'):
+                category_dir = self.config.MATERIAL_EVAL_PATH / split / category
+                material_splits[split][category] = sum(
+                    1 for path in category_dir.iterdir() if path.is_file()
+                ) if category_dir.exists() else 0
+                logger.info(
+                    f'Material {split} {category}: '
+                    f'{material_splits[split][category]} images'
+                )
 
         total = sum(sum(split.values()) for split in counts.values())
         logger.info(f'Total YOLO train/validation images: {total}')
         return {
             'train': counts['train'],
             'val': counts['val'],
-            'material_test': material_test,
+            'material_validation': material_splits['validation'],
+            'material_test': material_splits['test'],
             'total': total,
         }
 

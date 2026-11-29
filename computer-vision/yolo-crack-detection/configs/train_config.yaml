@@ -45,6 +45,6 @@ inference:
   output_video_fps: 20
 
 mechanics:
-  min_substrate_entropy: 3.0
-  min_gabor_energy: 0.005
-  max_directional_anisotropy: 0.3
+  min_substrate_entropy: 2.0
+  min_gabor_energy: 0.025
+  max_directional_anisotropy: 0.25

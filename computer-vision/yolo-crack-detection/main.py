@@ -53,7 +53,34 @@ def _resolve_training_dir(detector, results):
     return None
 
 
-def _write_run_manifest(config, run_name, args, metrics=None, training_dir=None):
+def _organize_training_outputs(run_dir, training_dir):
+    run_dir = Path(run_dir)
+    training_dir = Path(training_dir)
+    plots_dir = run_dir / 'plots'
+    plots_dir.mkdir(parents=True, exist_ok=True)
+
+    for pattern in (
+        'results.png',
+        'train_batch*.jpg',
+        'val_batch*_labels.jpg',
+        'val_batch*_pred.jpg',
+    ):
+        for path in training_dir.glob(pattern):
+            path.unlink()
+
+    for source_name, target_name in (
+        ('confusion_matrix.png', 'training_confusion_matrix.png'),
+        ('confusion_matrix_normalized.png', 'training_confusion_matrix_normalized.png'),
+    ):
+        source = training_dir / source_name
+        if source.exists():
+            target = plots_dir / target_name
+            if target.exists():
+                raise FileExistsError(f'Training plot destination already exists: {target}')
+            source.replace(target)
+
+
+def _write_run_manifest(config, run_name, args, training_dir=None):
     manifest = {
         'run_name': run_name,
         'training_date': datetime.now().isoformat(),
@@ -81,9 +108,6 @@ def _write_run_manifest(config, run_name, args, metrics=None, training_dir=None)
             'run_name': args.run_name,
         },
     }
-    if metrics:
-        manifest['metrics'] = metrics
-
     manifest_path = config.OUTPUTS_PATH / 'run_manifest.json'
     with open(manifest_path, 'w', encoding='utf-8') as f:
         json.dump(manifest, f, indent=2, ensure_ascii=False)
@@ -170,7 +194,7 @@ def main():
     logger.info('Training completed!')
     logger.info('=' * 60)
 
-    metrics = generate_metrics_report(config, results, detector=detector)
+    generate_metrics_report(config, results, detector=detector)
 
     training_dir = _resolve_training_dir(detector, results)
     if training_dir:
@@ -180,11 +204,7 @@ def main():
                 results_csv,
                 save_path=config.OUTPUTS_PATH / 'plots' / 'training_curves.png',
             )
-        raw_training_plot = training_dir / 'results.png'
-        if raw_training_plot.exists():
-            raw_training_plot.unlink()
-        for batch_plot in training_dir.glob('train_batch*.jpg'):
-            batch_plot.unlink()
+        _organize_training_outputs(config.OUTPUTS_PATH, training_dir)
         best_pt = training_dir / 'weights' / 'best.pt'
         if best_pt.exists():
             shutil.copy2(best_pt, config.OUTPUTS_PATH / 'best_model.pt')
@@ -198,7 +218,7 @@ def main():
         except Exception as e:
             logger.warning(f'Could not save model directly: {e}')
 
-    _write_run_manifest(config, run_name, args, metrics=metrics, training_dir=training_dir)
+    _write_run_manifest(config, run_name, args, training_dir=training_dir)
 
     logger.info(f'All outputs saved to: {config.OUTPUTS_PATH}')
     logger.info('Generated files:')
