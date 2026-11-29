@@ -87,6 +87,10 @@ class YOLOCrackDetector:
             workers=self.config.NUM_WORKERS,
             save=True,
             task=self.config.TASK,
+            project=str(self.config.OUTPUTS_PATH),
+            name='training',
+            exist_ok=True,
+            plots=True,
         )
         if save_period and int(save_period) > 0:
             train_kwargs['save_period'] = int(save_period)

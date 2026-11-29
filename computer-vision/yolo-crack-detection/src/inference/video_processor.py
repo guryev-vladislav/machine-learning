@@ -1,6 +1,7 @@
 import json
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -24,7 +25,11 @@ class VideoProcessor:
         self.config = config or Config()
         self.model_path = model_path
         self.detector = None
-        self.mechanics_validator = ConcreteCrackMechanicsValidator()
+        self.mechanics_validator = ConcreteCrackMechanicsValidator(
+            min_substrate_entropy=self.config.MIN_SUBSTRATE_ENTROPY,
+            min_gabor_energy=self.config.MIN_GABOR_ENERGY,
+            max_directional_anisotropy=self.config.MAX_DIRECTIONAL_ANISOTROPY,
+        )
 
     def _init_detector(self):
         if self.detector is None:
@@ -45,11 +50,27 @@ class VideoProcessor:
             logger.error(f'Video not found: {video_path}')
             return None
 
+        generated_run_dir = None
         if output_path is None:
-            output_path = self.config.OUTPUTS_PATH / f'{video_path.stem}_detected.mp4'
+            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+            generated_run_dir = self.config.OUTPUTS_PATH / f'inference_{timestamp}'
+            output_path = generated_run_dir / f'{video_path.stem}_detected.mp4'
 
         output_path = Path(output_path)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        if generated_run_dir is not None:
+            manifest = {
+                'run_name': generated_run_dir.name,
+                'created_at': datetime.now().isoformat(),
+                'task': 'video_inference',
+                'input_video': str(video_path.resolve()),
+                'model': str(Path(self.model_path).resolve()) if self.model_path else None,
+                'output_video': str(output_path.resolve()),
+            }
+            (generated_run_dir / 'run_manifest.json').write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False) + '\n',
+                encoding='utf-8',
+            )
 
         logger.info(f'Processing video: {video_path}')
         logger.info(f'Output will be saved to: {output_path}')
@@ -80,6 +101,11 @@ class VideoProcessor:
         frame_count = 0
         crack_frames = []
         no_crack_frames = []
+        material_verdicts = {
+            'concrete_like': 0,
+            'non_concrete_like': 0,
+            'uncertain': 0,
+        }
         yolo_candidates = 0
         verified_cracks = 0
         rejected_candidates = 0
@@ -106,10 +132,13 @@ class VideoProcessor:
 
                     if is_crack:
                         yolo_candidates += 1
-                        roi_mask = np.full(frame.shape[:2], 255, dtype=np.uint8)
+                        roi_mask = self.mechanics_validator.extract_candidate_mask(frame)
                         mechanics_result = self.mechanics_validator.evaluate(frame, roi_mask)
                         geometry_result = self.mechanics_validator.analyze_geometry(roi_mask)
                         is_verified = mechanics_result['verified']
+                        material_verdict = mechanics_result['material_verdict']
+                        material_verdicts.setdefault(material_verdict, 0)
+                        material_verdicts[material_verdict] += 1
                         if is_verified:
                             verified_cracks += 1
                             total_crack_pixels += geometry_result['pixel_count']
@@ -153,6 +182,7 @@ class VideoProcessor:
         logger.info(f'  YOLO candidates: {yolo_candidates}')
         logger.info(f'  Verified cracks: {verified_cracks}')
         logger.info(f'  Rejected by mechanics: {rejected_candidates}')
+        logger.info(f'  Material verdicts: {material_verdicts}')
         if crack_pixel_counts:
             avg_pixels = int(np.mean(crack_pixel_counts))
             min_pixels = min(crack_pixel_counts)
@@ -169,6 +199,7 @@ class VideoProcessor:
             yolo_candidates=yolo_candidates,
             verified_cracks=verified_cracks,
             rejected_candidates=rejected_candidates,
+            material_verdicts=material_verdicts,
             total_crack_pixels=total_crack_pixels,
             crack_pixel_counts=crack_pixel_counts,
         )
@@ -178,12 +209,19 @@ class VideoProcessor:
     def _draw_result(self, frame, is_crack, confidence, mechanics_result=None, geometry_result=None):
         h, w = frame.shape[:2]
         verified = bool(mechanics_result and mechanics_result['verified'])
+        material_verdict = mechanics_result.get('material_verdict') if mechanics_result else None
         if verified:
             color = (0, 255, 0)
-            label = 'CRACK (VERIFIED)'
+            label = 'CONCRETE-LIKE CRACK'
+        elif material_verdict == 'non_concrete_like':
+            color = (0, 255, 255)
+            label = 'NON-CONCRETE TEXTURE'
+        elif material_verdict == 'concrete_like':
+            color = (0, 165, 255)
+            label = 'CRACK REJECTED BY GEOMETRY'
         elif is_crack:
             color = (0, 255, 255)
-            label = 'FALSE POSITIVE (REJECTED BY MECHANICS)'
+            label = 'MATERIAL UNCERTAIN'
         else:
             color = (128, 128, 128)
             label = 'NO CRACK'
@@ -223,6 +261,7 @@ class VideoProcessor:
         yolo_candidates=0,
         verified_cracks=0,
         rejected_candidates=0,
+        material_verdicts=None,
         total_crack_pixels=0,
         crack_pixel_counts=None,
     ):
@@ -270,6 +309,7 @@ class VideoProcessor:
             'yolo_candidates': yolo_candidates,
             'verified_cracks': verified_cracks,
             'rejected_by_mechanics': rejected_candidates,
+            'material_verdicts': material_verdicts or {},
             'verified_frame_ratio': (verified_cracks / total_frames if total_frames else 0.0),
             'crack_geometry': {
                 'total_pixels': total_crack_pixels,

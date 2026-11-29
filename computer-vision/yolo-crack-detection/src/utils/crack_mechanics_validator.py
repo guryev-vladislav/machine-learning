@@ -1,7 +1,7 @@
 """Deterministic physical plausibility checks for candidate concrete cracks."""
 
 import logging
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -31,6 +31,9 @@ class ConcreteCrackMechanicsValidator:
         min_texture_variance: float = 10.0,
         min_profile_score: float = 0.15,
         acceptance_threshold: float = 0.6,
+        min_substrate_entropy: float = 3.0,
+        min_gabor_energy: float = 0.005,
+        max_directional_anisotropy: float = 0.3,
     ):
         if tortuosity_range[0] <= 0 or tortuosity_range[1] < tortuosity_range[0]:
             raise ValueError('tortuosity_range must be a positive ascending range')
@@ -40,11 +43,20 @@ class ConcreteCrackMechanicsValidator:
             raise ValueError('min_profile_score must be between 0 and 1')
         if not 0 <= acceptance_threshold <= 1:
             raise ValueError('acceptance_threshold must be between 0 and 1')
+        if min_substrate_entropy < 0:
+            raise ValueError('min_substrate_entropy must be non-negative')
+        if min_gabor_energy < 0:
+            raise ValueError('min_gabor_energy must be non-negative')
+        if not 0 <= max_directional_anisotropy <= 1:
+            raise ValueError('max_directional_anisotropy must be between 0 and 1')
 
         self.tortuosity_range = tortuosity_range
         self.min_texture_variance = float(min_texture_variance)
         self.min_profile_score = float(min_profile_score)
         self.acceptance_threshold = float(acceptance_threshold)
+        self.min_substrate_entropy = float(min_substrate_entropy)
+        self.min_gabor_energy = float(min_gabor_energy)
+        self.max_directional_anisotropy = float(max_directional_anisotropy)
 
     @staticmethod
     def _as_binary_mask(roi_mask: np.ndarray) -> np.ndarray:
@@ -70,6 +82,65 @@ class ConcreteCrackMechanicsValidator:
             skeleton = cv2.bitwise_or(skeleton, cv2.subtract(eroded, opened))
             work = eroded
         return skeleton
+
+    def extract_candidate_mask(self, image: np.ndarray) -> np.ndarray:
+        """Extract the dominant dark, elongated candidate from a positive frame."""
+        image = np.asarray(image)
+        if image.ndim == 3 and image.shape[2] == 3:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        elif image.ndim == 2:
+            gray = image.astype(np.uint8)
+        else:
+            raise ValueError('image must be a non-empty grayscale or BGR image')
+        if gray.size == 0:
+            raise ValueError('image must be a non-empty grayscale or BGR image')
+
+        height, width = gray.shape
+        min_dimension = min(height, width)
+        block_size = min(31, min_dimension if min_dimension % 2 else min_dimension - 1)
+        if block_size < 3:
+            return np.zeros(gray.shape, dtype=np.uint8)
+
+        gray = cv2.GaussianBlur(gray, (3, 3), 0)
+        candidates = cv2.adaptiveThreshold(
+            gray,
+            255,
+            cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+            cv2.THRESH_BINARY_INV,
+            block_size,
+            5,
+        )
+        candidates = cv2.morphologyEx(
+            candidates,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)),
+        )
+
+        component_count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            candidates,
+            connectivity=8,
+        )
+        min_area = max(3, int(min_dimension * 0.04))
+        max_area = gray.size * 0.08
+        valid_components = []
+        for component_id in range(1, component_count):
+            _, _, component_width, component_height, area = stats[component_id]
+            if area < min_area or area > max_area:
+                continue
+            aspect_ratio = max(
+                component_width / component_height,
+                component_height / component_width,
+            )
+            density = area / (component_width * component_height)
+            if aspect_ratio < 1.5 and density > 0.2:
+                continue
+            valid_components.append((area, component_id))
+
+        if not valid_components:
+            return np.zeros(gray.shape, dtype=np.uint8)
+
+        _, dominant_component = max(valid_components)
+        return (labels == dominant_component).astype(np.uint8) * 255
 
     def validate_tortuosity(self, roi_mask: np.ndarray) -> Dict[str, Any]:
         """Measure crack path length divided by its endpoint distance.
@@ -119,7 +190,11 @@ class ConcreteCrackMechanicsValidator:
             'passed': passed,
         }
 
-    def validate_texture(self, roi_gray: np.ndarray) -> Dict[str, Any]:
+    def validate_texture(
+        self,
+        roi_gray: np.ndarray,
+        roi_mask: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
         """Estimate concrete roughness from peripheral Laplacian variance.
 
         The center of a crack can be dark and smooth, so the Laplacian is
@@ -131,8 +206,15 @@ class ConcreteCrackMechanicsValidator:
         if gray.ndim != 2 or gray.size == 0:
             raise ValueError('roi_gray must be a non-empty two-dimensional array')
         gray = cv2.normalize(gray.astype(np.uint8), None, 0, 255, cv2.NORM_MINMAX)
-        edges = cv2.Canny(gray, 50, 150)
-        ring = cv2.dilate(edges, np.ones((5, 5), np.uint8), iterations=1)
+        if roi_mask is None:
+            edges = cv2.Canny(gray, 50, 150)
+            ring = cv2.dilate(edges, np.ones((5, 5), np.uint8), iterations=1)
+        else:
+            mask = self._as_binary_mask(roi_mask)
+            if mask.shape != gray.shape:
+                raise ValueError('roi_gray and roi_mask must have identical dimensions')
+            expanded = cv2.dilate(mask, np.ones((5, 5), np.uint8), iterations=1)
+            ring = cv2.subtract(expanded, mask)
         values = cv2.Laplacian(gray, cv2.CV_64F)[ring > 0]
         variance = float(np.var(values)) if values.size else 0.0
         return {
@@ -141,7 +223,11 @@ class ConcreteCrackMechanicsValidator:
             'passed': variance >= self.min_texture_variance,
         }
 
-    def validate_intensity_profile(self, roi_gray: np.ndarray) -> Dict[str, Any]:
+    def validate_intensity_profile(
+        self,
+        roi_gray: np.ndarray,
+        roi_mask: Optional[np.ndarray] = None,
+    ) -> Dict[str, Any]:
         """Score a dark V/U-shaped cross-section characteristic of a crack.
 
         The profile is sampled through the darkest local region. A valid
@@ -153,11 +239,57 @@ class ConcreteCrackMechanicsValidator:
             raise ValueError('roi_gray must be a non-empty two-dimensional array')
         gray = gray.astype(np.float32)
         blurred = cv2.GaussianBlur(gray, (0, 0), 1.0)
-        row, col = np.unravel_index(np.argmin(blurred), blurred.shape)
-        half_width = max(2, min(gray.shape) // 8)
-        x0 = max(0, col - half_width)
-        x1 = min(gray.shape[1], col + half_width + 1)
-        profile = blurred[row, x0:x1]
+
+        if roi_mask is None:
+            row, col = np.unravel_index(np.argmin(blurred), blurred.shape)
+            half_width = max(2, min(gray.shape) // 8)
+            x0 = max(0, col - half_width)
+            x1 = min(gray.shape[1], col + half_width + 1)
+            profile = blurred[row, x0:x1]
+        else:
+            mask = self._as_binary_mask(roi_mask)
+            if mask.shape != gray.shape:
+                raise ValueError('roi_gray and roi_mask must have identical dimensions')
+            points_yx = np.column_stack(np.where(mask > 0))
+            if not len(points_yx):
+                return {
+                    'profile_score': 0.0,
+                    'center_intensity': 0.0,
+                    'side_intensity': 0.0,
+                    'contrast': 0.0,
+                    'passed': False,
+                }
+
+            point_values = blurred[mask > 0]
+            center_y, center_x = points_yx[int(np.argmin(point_values))]
+            points_xy = points_yx[:, ::-1].astype(np.float32)
+            centered_points = points_xy - points_xy.mean(axis=0)
+            if len(points_xy) > 1 and np.any(centered_points):
+                _, _, vectors = np.linalg.svd(centered_points, full_matrices=False)
+                direction = vectors[0]
+            else:
+                direction = np.array([1.0, 0.0])
+            normal = np.array([-direction[1], direction[0]])
+            half_width = max(2, min(gray.shape) // 8)
+            offsets = np.arange(-half_width, half_width + 1)
+            sample_x = np.rint(center_x + normal[0] * offsets).astype(int)
+            sample_y = np.rint(center_y + normal[1] * offsets).astype(int)
+            in_bounds = (
+                (sample_x >= 0)
+                & (sample_x < gray.shape[1])
+                & (sample_y >= 0)
+                & (sample_y < gray.shape[0])
+            )
+            profile = blurred[sample_y[in_bounds], sample_x[in_bounds]]
+            if len(profile) < 3:
+                return {
+                    'profile_score': 0.0,
+                    'center_intensity': float(blurred[center_y, center_x]),
+                    'side_intensity': 0.0,
+                    'contrast': 0.0,
+                    'passed': False,
+                }
+
         center = float(profile[len(profile) // 2])
         side_width = max(1, len(profile) // 4)
         side_mean = float(np.mean(np.r_[profile[:side_width], profile[-side_width:]]))
@@ -170,6 +302,173 @@ class ConcreteCrackMechanicsValidator:
             'side_intensity': side_mean,
             'contrast': contrast,
             'passed': score >= self.min_profile_score,
+        }
+
+    @staticmethod
+    def _glcm_texture_features(gray: np.ndarray, sample_mask: np.ndarray) -> Dict[str, Any]:
+        levels = 16
+        quantized = (gray.astype(np.uint16) * levels // 256).astype(np.uint8)
+        height, width = quantized.shape
+        contrasts = []
+        homogeneities = []
+        entropies = []
+        offsets = ((0, 1), (1, 1), (1, 0), (1, -1))
+
+        for dy, dx in offsets:
+            y_source = slice(max(0, -dy), min(height, height - dy))
+            y_target = slice(max(0, dy), min(height, height + dy))
+            x_source = slice(max(0, -dx), min(width, width - dx))
+            x_target = slice(max(0, dx), min(width, width + dx))
+            pair_mask = sample_mask[y_source, x_source] & sample_mask[y_target, x_target]
+            if not np.any(pair_mask):
+                continue
+
+            first = quantized[y_source, x_source][pair_mask]
+            second = quantized[y_target, x_target][pair_mask]
+            counts = np.bincount(first * levels + second, minlength=levels**2)
+            glcm = counts.reshape(levels, levels).astype(np.float64)
+            glcm += glcm.T
+            glcm /= glcm.sum()
+
+            differences = np.abs(
+                np.arange(levels)[:, np.newaxis] - np.arange(levels)[np.newaxis, :]
+            )
+            contrasts.append(float(np.sum(glcm * differences**2)))
+            homogeneities.append(float(np.sum(glcm / (1.0 + differences))))
+            probabilities = glcm[glcm > 0]
+            entropies.append(float(-np.sum(probabilities * np.log2(probabilities))))
+
+        return {
+            'contrast': float(np.mean(contrasts)) if contrasts else 0.0,
+            'homogeneity': float(np.mean(homogeneities)) if homogeneities else 0.0,
+            'entropy': float(np.mean(entropies)) if entropies else 0.0,
+            'directional_contrast': contrasts,
+        }
+
+    @staticmethod
+    def _gabor_texture_features(gray: np.ndarray, sample_mask: np.ndarray) -> Dict[str, Any]:
+        normalized = gray.astype(np.float32) / 255.0
+        energies = []
+        for angle in (0, np.pi / 4, np.pi / 2, 3 * np.pi / 4):
+            kernel = cv2.getGaborKernel(
+                (15, 15),
+                sigma=3.0,
+                theta=angle,
+                lambd=8.0,
+                gamma=0.5,
+                psi=0,
+                ktype=cv2.CV_32F,
+            )
+            kernel -= kernel.mean()
+            kernel /= max(float(np.sum(np.abs(kernel))), 1e-8)
+            response = cv2.filter2D(normalized, cv2.CV_32F, kernel)
+            values = np.abs(response[sample_mask])
+            energies.append(float(np.mean(values)) if values.size else 0.0)
+
+        total_energy = float(sum(energies))
+        if total_energy > 1e-8:
+            orientation_probabilities = np.asarray(energies) / total_energy
+            anisotropy = float(
+                np.clip((orientation_probabilities.max() - 0.25) / 0.75, 0.0, 1.0)
+            )
+        else:
+            anisotropy = 0.0
+
+        return {
+            'orientation_energy': energies,
+            'total_energy': total_energy,
+            'directional_anisotropy': anisotropy,
+        }
+
+    def analyze_substrate_texture(
+        self,
+        roi_gray: np.ndarray,
+        roi_mask: np.ndarray,
+    ) -> Dict[str, Any]:
+        """Compare crack-adjacent substrate texture with concrete-like cues.
+
+        This deterministic descriptor uses GLCM statistics and Gabor directionality.
+        It is a heuristic: similar granular materials can have indistinguishable
+        texture, so only strongly textured, weakly directional samples are accepted.
+        """
+        gray = np.asarray(roi_gray)
+        if gray.ndim != 2 or gray.size == 0:
+            raise ValueError('roi_gray must be a non-empty two-dimensional array')
+        gray = gray.astype(np.uint8)
+        mask = self._as_binary_mask(roi_mask)
+        if mask.shape != gray.shape:
+            raise ValueError('roi_gray and roi_mask must have identical dimensions')
+        if cv2.countNonZero(mask) == 0:
+            return {
+                'verdict': 'uncertain',
+                'confidence': 0.0,
+                'sample_count': 0,
+                'glcm': {'contrast': 0.0, 'homogeneity': 0.0, 'entropy': 0.0,
+                         'directional_contrast': []},
+                'gabor': {'orientation_energy': [], 'total_energy': 0.0,
+                          'directional_anisotropy': 0.0},
+            }
+
+        x, y, width, height = cv2.boundingRect(mask)
+        margin = max(12, min(64, int(max(width, height) * 0.1)))
+        x0, y0 = max(0, x - margin), max(0, y - margin)
+        x1 = min(gray.shape[1], x + width + margin)
+        y1 = min(gray.shape[0], y + height + margin)
+        context_gray = gray[y0:y1, x0:x1]
+        context_mask = mask[y0:y1, x0:x1]
+
+        scale = min(1.0, 256.0 / max(context_gray.shape))
+        if scale < 1.0:
+            size = (
+                max(2, int(round(context_gray.shape[1] * scale))),
+                max(2, int(round(context_gray.shape[0] * scale))),
+            )
+            context_gray = cv2.resize(context_gray, size, interpolation=cv2.INTER_AREA)
+            context_mask = cv2.resize(context_mask, size, interpolation=cv2.INTER_AREA)
+            context_mask = (context_mask > 0).astype(np.uint8) * 255
+
+        min_dimension = min(context_gray.shape)
+        outer_radius = max(3, min(16, min_dimension // 5))
+        inner_radius = max(1, outer_radius // 3)
+        outer_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * outer_radius + 1, 2 * outer_radius + 1)
+        )
+        inner_kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE, (2 * inner_radius + 1, 2 * inner_radius + 1)
+        )
+        outer_ring = cv2.dilate(context_mask, outer_kernel)
+        inner_ring = cv2.dilate(context_mask, inner_kernel)
+        substrate_mask = cv2.subtract(outer_ring, inner_ring) > 0
+        sample_count = int(np.count_nonzero(substrate_mask))
+
+        glcm = self._glcm_texture_features(context_gray, substrate_mask)
+        gabor = self._gabor_texture_features(context_gray, substrate_mask)
+        if sample_count < 64 or gabor['total_energy'] < self.min_gabor_energy:
+            verdict = 'uncertain'
+        elif gabor['directional_anisotropy'] > self.max_directional_anisotropy:
+            verdict = 'non_concrete_like'
+        elif glcm['entropy'] < self.min_substrate_entropy:
+            verdict = 'uncertain'
+        else:
+            verdict = 'concrete_like'
+
+        entropy_score = min(glcm['entropy'] / max(self.min_substrate_entropy, 1e-8), 1.0)
+        energy_score = min(gabor['total_energy'] / max(self.min_gabor_energy, 1e-8), 1.0)
+        confidence = float(
+            np.clip(
+                entropy_score
+                * energy_score
+                * (1.0 - gabor['directional_anisotropy']),
+                0.0,
+                1.0,
+            )
+        )
+        return {
+            'verdict': verdict,
+            'confidence': confidence,
+            'sample_count': sample_count,
+            'glcm': glcm,
+            'gabor': gabor,
         }
 
     def analyze_geometry(self, roi_mask: np.ndarray) -> Dict[str, Any]:
@@ -238,19 +537,25 @@ class ConcreteCrackMechanicsValidator:
             raise ValueError('roi_crop and roi_mask must have identical dimensions')
 
         tortuosity = self.validate_tortuosity(mask)
-        texture = self.validate_texture(gray)
-        profile = self.validate_intensity_profile(gray)
+        texture = self.validate_texture(gray, mask)
+        profile = self.validate_intensity_profile(gray, mask)
+        substrate = self.analyze_substrate_texture(gray, mask)
         checks = [tortuosity['passed'], texture['passed'], profile['passed']]
         confidence = float(np.mean(checks))
-        verified = confidence >= self.acceptance_threshold
+        crack_plausible = cv2.countNonZero(mask) > 0 and confidence >= self.acceptance_threshold
+        verified = crack_plausible and substrate['verdict'] == 'concrete_like'
         return {
             'verified': verified,
             'is_valid': verified,
+            'crack_plausible': crack_plausible,
+            'material_verdict': substrate['verdict'],
+            'material_confidence': substrate['confidence'],
             'mechanics_confidence': confidence,
             'confidence': confidence,
             'metrics': {
                 'tortuosity': tortuosity,
                 'texture': texture,
                 'intensity_profile': profile,
+                'substrate_texture': substrate,
             },
         }

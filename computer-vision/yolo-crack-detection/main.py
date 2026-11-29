@@ -8,7 +8,7 @@ from src.data_preparation.dataset_converter import DatasetConverter
 from src.models.yolo_crack_detector import YOLOCrackDetector
 from src.utils.config import Config
 from src.utils.logging_setup import get_logger, shutdown_logging
-from src.utils.visualizer import plot_class_distribution
+from src.utils.visualizer import plot_class_distribution, plot_ultralytics_training_curves
 from train import generate_metrics_report
 
 logger = get_logger(__name__)
@@ -28,7 +28,7 @@ def _build_run_config(args):
     if args.dataset_root:
         config.DATASET_ROOT = Path(args.dataset_root)
 
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
     if args.run_name:
         run_name = f'{args.run_name}_{timestamp}'
     else:
@@ -37,22 +37,6 @@ def _build_run_config(args):
     config.create_directories()
 
     return config, run_name, timestamp
-
-
-def _copy_tree(source_dir, target_dir):
-    source_dir = Path(source_dir)
-    target_dir = Path(target_dir)
-    if not source_dir.exists():
-        return
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for path in source_dir.rglob('*'):
-        if path.is_dir():
-            continue
-        rel = path.relative_to(source_dir)
-        dest = target_dir / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dest)
 
 
 def _resolve_training_dir(detector, results):
@@ -79,6 +63,12 @@ def _write_run_manifest(config, run_name, args, metrics=None, training_dir=None)
         'device': config.DEVICE,
         'dataset_root': str(config.DATASET_ROOT),
         'outputs_path': str(config.OUTPUTS_PATH),
+        'confidence_threshold': config.CONF_THRESHOLD,
+        'mechanics': {
+            'min_substrate_entropy': config.MIN_SUBSTRATE_ENTROPY,
+            'min_gabor_energy': config.MIN_GABOR_ENERGY,
+            'max_directional_anisotropy': config.MAX_DIRECTIONAL_ANISOTROPY,
+        },
         'config_path': str(config.config_path),
         'training_dir': str(training_dir) if training_dir else None,
         'args': {
@@ -155,18 +145,13 @@ def main():
 
         converter = DatasetConverter(config)
         converter.build_yolo_dataset()
-        dataset_info = converter.get_dataset_info()
-
-        try:
-            if dataset_info:
-                plot_class_distribution(
-                    dataset_info,
-                    save_path=config.OUTPUTS_PATH / 'class_distribution.png',
-                    title='Dataset Class Distribution',
-                )
-                logger.info('Class distribution plot saved')
-        except Exception as e:
-            logger.warning(f'Could not save class distribution plot: {e}')
+    converter = DatasetConverter(config, auto_download=False)
+    dataset_info = converter.get_dataset_info()
+    plot_class_distribution(
+        dataset_info,
+        save_path=config.OUTPUTS_PATH / 'plots' / 'class_distribution.png',
+        title='Dataset Split and Material Holdout Distribution',
+    )
 
     if args.skip_train:
         logger.info('Training skipped by flag. Only dataset preparation was executed.')
@@ -189,10 +174,21 @@ def main():
 
     training_dir = _resolve_training_dir(detector, results)
     if training_dir:
-        _copy_tree(training_dir, config.OUTPUTS_PATH / 'ultralytics_run')
+        results_csv = training_dir / 'results.csv'
+        if results_csv.exists():
+            plot_ultralytics_training_curves(
+                results_csv,
+                save_path=config.OUTPUTS_PATH / 'plots' / 'training_curves.png',
+            )
+        raw_training_plot = training_dir / 'results.png'
+        if raw_training_plot.exists():
+            raw_training_plot.unlink()
+        for batch_plot in training_dir.glob('train_batch*.jpg'):
+            batch_plot.unlink()
         best_pt = training_dir / 'weights' / 'best.pt'
         if best_pt.exists():
             shutil.copy2(best_pt, config.OUTPUTS_PATH / 'best_model.pt')
+            best_pt.unlink()
             logger.info(f'Best model copied to: {config.OUTPUTS_PATH / "best_model.pt"}')
 
     if not (config.OUTPUTS_PATH / 'best_model.pt').exists():
@@ -208,12 +204,10 @@ def main():
     logger.info('Generated files:')
     logger.info('  - best_model.pt')
     logger.info('  - metrics.json')
-    logger.info('  - classification_metrics.json')
-    logger.info('  - training_report.txt')
-    logger.info('  - training_metrics.png')
+    logger.info('  - reports/training_report.md')
+    logger.info('  - plots/class_distribution.png')
+    logger.info('  - plots/training_curves.png')
     logger.info('  - run_manifest.json')
-    if (config.OUTPUTS_PATH / 'class_distribution.png').exists():
-        logger.info('  - class_distribution.png')
 
 
 if __name__ == '__main__':

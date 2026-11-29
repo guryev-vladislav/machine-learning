@@ -46,35 +46,44 @@ class WoodCrackDownloader(DataDownloader):
         return self._download_path
 
     def _organize_wood(self, kaggle_path: Path):
-        """Organize Kaggle wood dataset and print structure."""
+        """Copy the dataset tree and summarize its images and annotations."""
         import shutil
 
-        # Print what we got
-        logger.info(f"Kaggle dataset structure:")
+        copied = 0
+        image_count = 0
+        annotation_count = 0
         for item in kaggle_path.rglob("*"):
-            if item.is_dir():
-                rel = item.relative_to(kaggle_path)
-                logger.info(f"  [DIR]  {rel}")
-            elif item.is_file():
-                rel = item.relative_to(kaggle_path)
-                logger.info(f"  [FILE] {rel}")
+            if not item.is_file():
+                continue
+            relative_path = item.relative_to(kaggle_path)
+            destination = self._download_path / relative_path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.exists():
+                shutil.copy2(item, destination)
+                copied += 1
+            if item.suffix.lower() in {'.jpg', '.jpeg', '.png', '.bmp'}:
+                image_count += 1
+            elif item.suffix.lower() == '.txt':
+                annotation_count += 1
 
-        # Copy everything
-        for item in kaggle_path.rglob("*"):
-            if item.is_file():
-                rel = item.relative_to(kaggle_path)
-                dest = self._download_path / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if not dest.exists():
-                    shutil.copy2(item, dest)
-
-        logger.info(f"Total files copied: {len(list(self._download_path.rglob('*')))}")
+        logger.info(
+            f'Copied {copied} new wood dataset files; source has {image_count} images '
+            f'and {annotation_count} annotations'
+        )
 
     def _has_files(self) -> bool:
-        """Check if wood dataset has files."""
-        return self._download_path.exists() and any(
-            self._download_path.rglob("*")
+        """Check that the wood images and their YOLO annotations are present."""
+        if not self._download_path.exists():
+            return False
+        image_present = any(
+            path.is_file() and path.suffix.lower() in {'.jpg', '.jpeg', '.png', '.bmp'}
+            for path in self._download_path.rglob('*')
         )
+        annotation_present = any(
+            path.is_file() and path.suffix.lower() == '.txt'
+            for path in self._download_path.rglob('*')
+        )
+        return image_present and annotation_present
 
 
 if __name__ == '__main__':

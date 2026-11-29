@@ -42,6 +42,10 @@ class Config:
         self.DATASET_ROOT = self._resolve_path(paths.get('dataset_root', 'data/dataset'))
         self.DEEPCRACK_PATH = self._resolve_path(paths.get('deepcrack', 'data/external/deepcrack'))
         self.SDNET_PATH = self._resolve_path(paths.get('sdnet', 'data/external/sdnet2018'))
+        self.WOOD_PATH = self._resolve_path(paths.get('wood_crack', 'data/external/wood_crack'))
+        self.MATERIAL_EVAL_PATH = self._resolve_path(
+            paths.get('material_eval', 'data/material_eval')
+        )
         self.OUTPUTS_PATH = self._resolve_path(paths.get('outputs', 'outputs'))
         self.PRETRAINED_MODELS_PATH = self._resolve_path(
             paths.get('pretrained_models', 'src/models/pretrained')
@@ -56,6 +60,7 @@ class Config:
         dataset = cfg.get('dataset', {})
         self.TRAIN_SPLIT = dataset.get('train_split', 0.8)
         self.VAL_SPLIT = dataset.get('val_split', 0.2)
+        self.TEST_SPLIT = dataset.get('test_split', 0.2)
         self.RANDOM_SEED = dataset.get('random_seed', 42)
         self.CLASS_NAMES = dataset.get('class_names', ['no_crack', 'crack'])
         if len(self.CLASS_NAMES) != 2:
@@ -64,6 +69,8 @@ class Config:
             raise ValueError('train_split must be between 0 and 1')
         if not 0 < self.VAL_SPLIT < 1:
             raise ValueError('val_split must be between 0 and 1')
+        if not 0 < self.TEST_SPLIT < 1:
+            raise ValueError('test_split must be between 0 and 1')
 
         training = cfg.get('training', {})
         self.DEVICE = training.get('device', 'cuda:0')
@@ -82,6 +89,19 @@ class Config:
         self.DRAW_CONFIDENT = inference.get('draw_confident', True)
         self.OUTPUT_VIDEO_FPS = inference.get('output_video_fps', 20)
         self.PIXELS_TO_MM_SCALE = inference.get('pixels_to_mm_scale', None)
+
+        mechanics = cfg.get('mechanics', {})
+        self.MIN_SUBSTRATE_ENTROPY = mechanics.get('min_substrate_entropy', 3.0)
+        self.MIN_GABOR_ENERGY = mechanics.get('min_gabor_energy', 0.005)
+        self.MAX_DIRECTIONAL_ANISOTROPY = mechanics.get(
+            'max_directional_anisotropy', 0.3
+        )
+        if self.MIN_SUBSTRATE_ENTROPY < 0:
+            raise ValueError('min_substrate_entropy must be non-negative')
+        if self.MIN_GABOR_ENERGY < 0:
+            raise ValueError('min_gabor_energy must be non-negative')
+        if not 0 <= self.MAX_DIRECTIONAL_ANISOTROPY <= 1:
+            raise ValueError('max_directional_anisotropy must be between 0 and 1')
 
     def _resolve_path(self, path_str):
         path = Path(path_str)

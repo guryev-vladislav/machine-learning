@@ -45,6 +45,26 @@ class ConfigTests(unittest.TestCase):
         config = Config()
         self.assertEqual(config.TASK, 'classify')
 
+    def test_material_texture_thresholds_can_be_configured(self):
+        from src.utils.config import Config
+
+        config_path = self._write_test_config(
+            {
+                'mechanics': {
+                    'min_substrate_entropy': 3.5,
+                    'min_gabor_energy': 0.01,
+                    'max_directional_anisotropy': 0.7,
+                }
+            }
+        )
+        try:
+            config = Config(config_path)
+            self.assertEqual(config.MIN_SUBSTRATE_ENTROPY, 3.5)
+            self.assertEqual(config.MIN_GABOR_ENERGY, 0.01)
+            self.assertEqual(config.MAX_DIRECTIONAL_ANISOTROPY, 0.7)
+        finally:
+            Path(config_path).unlink(missing_ok=True)
+
     def test_conf_threshold_between_0_and_1(self):
         from src.utils.config import Config
 

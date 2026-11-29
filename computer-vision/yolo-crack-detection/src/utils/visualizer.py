@@ -346,47 +346,174 @@ def plot_class_distribution(class_counts, save_path=None, title='Class Distribut
         logger.warning('No class data to plot')
         return
 
-    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    split_counts = {
+        split: counts for split, counts in class_counts.items() if isinstance(counts, dict)
+    }
+    if split_counts:
+        splits = list(split_counts)
+        classes = list(dict.fromkeys(
+            class_name
+            for counts in split_counts.values()
+            for class_name in counts
+        ))
+        fig, ax = plt.subplots(figsize=(max(9, len(classes) * 1.6), 5))
+        positions = np.arange(len(classes))
+        width = 0.8 / len(splits)
+        colors = plt.get_cmap('Set2')(np.linspace(0, 1, len(splits)))
+        for split_index, split in enumerate(splits):
+            counts = [split_counts[split].get(class_name, 0) for class_name in classes]
+            bars = ax.bar(
+                positions + (split_index - (len(splits) - 1) / 2) * width,
+                counts,
+                width,
+                label=split.replace('_', ' ').title(),
+                color=colors[split_index],
+                edgecolor='white',
+            )
+            ax.bar_label(bars, fmt='%d', padding=2, fontsize=8)
+        ax.set_xticks(positions, classes, rotation=20, ha='right')
+        ax.set_ylabel('Images')
+        ax.set_title(title, fontsize=14, fontweight='bold')
+        ax.legend()
+        ax.grid(True, alpha=0.25, axis='y')
+        fig.tight_layout()
+    else:
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        classes = list(class_counts.keys())
+        counts = list(class_counts.values())
+        colors = plt.get_cmap('Set2')(np.linspace(0, 1, len(classes)))
 
-    classes = list(class_counts.keys())
-    counts = list(class_counts.values())
-    colors = plt.get_cmap('Set2')(np.linspace(0, 1, len(classes)))
-
-    bars = axes[0].bar(classes, counts, color=colors, alpha=0.8, edgecolor='black', linewidth=2)
-    for bar, count in zip(bars, counts):
-        height = bar.get_height()
-        axes[0].text(
-            bar.get_x() + bar.get_width() / 2.0,
-            height,
-            f'{int(count)}',
-            ha='center',
-            va='bottom',
-            fontsize=12,
-            fontweight='bold',
+        bars = axes[0].bar(
+            classes, counts, color=colors, alpha=0.8, edgecolor='black', linewidth=2
         )
+        for bar, count in zip(bars, counts):
+            axes[0].text(
+                bar.get_x() + bar.get_width() / 2.0,
+                bar.get_height(),
+                f'{int(count)}',
+                ha='center',
+                va='bottom',
+                fontsize=12,
+                fontweight='bold',
+            )
 
-    axes[0].set_ylabel('Count', fontsize=12)
-    axes[0].set_title('Absolute Distribution', fontsize=13, fontweight='bold')
-    axes[0].grid(True, alpha=0.3, axis='y')
-
-    axes[1].pie(
-        counts,
-        labels=classes,
-        autopct='%1.1f%%',
-        colors=colors,
-        startangle=90,
-        textprops={'fontsize': 12, 'fontweight': 'bold'},
-    )
-    axes[1].set_title('Relative Distribution', fontsize=13, fontweight='bold')
-
-    plt.suptitle(title, fontsize=16, fontweight='bold')
-    plt.tight_layout()
+        axes[0].set_ylabel('Count', fontsize=12)
+        axes[0].set_title('Absolute Distribution', fontsize=13, fontweight='bold')
+        axes[0].grid(True, alpha=0.3, axis='y')
+        axes[1].pie(
+            counts,
+            labels=classes,
+            autopct='%1.1f%%',
+            colors=colors,
+            startangle=90,
+            textprops={'fontsize': 12, 'fontweight': 'bold'},
+        )
+        axes[1].set_title('Relative Distribution', fontsize=13, fontweight='bold')
+        plt.suptitle(title, fontsize=16, fontweight='bold')
+        plt.tight_layout()
 
     if save_path:
         Path(save_path).parent.mkdir(parents=True, exist_ok=True)
-        plt.savefig(save_path, dpi=300, bbox_inches='tight')
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
         logger.info(f'Saved class distribution to {save_path}')
-        plt.close()
+        plt.close(fig)
+    else:
+        plt.show()
+
+
+def plot_evaluation_metrics(category_metrics, save_path=None):
+    if not category_metrics:
+        logger.warning('No evaluation metrics to plot')
+        return
+
+    metric_names = ('recall', 'precision', 'specificity', 'accuracy')
+    categories = list(category_metrics)
+    positions = np.arange(len(categories))
+    width = 0.8 / len(metric_names)
+    fig, ax = plt.subplots(figsize=(max(10, len(categories) * 2), 5))
+    colors = plt.get_cmap('Set2')(np.linspace(0, 1, len(metric_names)))
+
+    for metric_index, metric in enumerate(metric_names):
+        values = []
+        for category in categories:
+            metrics = category_metrics[category]
+            support = (
+                metrics.get('positive_support', 0)
+                if metric == 'recall'
+                else metrics.get('negative_support', 0)
+                if metric == 'specificity'
+                else metrics.get('tp', 0) + metrics.get('fp', 0)
+                if metric == 'precision'
+                else metrics.get('total', 0)
+            )
+            values.append(metrics.get(metric, 0.0) if support else np.nan)
+        ax.bar(
+            positions + (metric_index - (len(metric_names) - 1) / 2) * width,
+            values,
+            width,
+            label=metric.title(),
+            color=colors[metric_index],
+        )
+
+    ax.set_xticks(positions, categories, rotation=20, ha='right')
+    ax.set_ylim(0, 1.05)
+    ax.set_ylabel('Score')
+    ax.set_title('YOLO Test Metrics by Category', fontweight='bold')
+    ax.legend(ncols=4)
+    ax.grid(True, alpha=0.25, axis='y')
+    fig.tight_layout()
+
+    if save_path:
+        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+        plt.close(fig)
+        logger.info(f'Saved evaluation metrics plot to {save_path}')
+    else:
+        plt.show()
+
+
+def plot_material_verdicts(material_metrics, save_path=None):
+    if not material_metrics:
+        logger.warning('No material verdict metrics to plot')
+        if save_path:
+            fig, ax = plt.subplots(figsize=(7, 3))
+            ax.text(0.5, 0.5, 'No material-labeled categories were evaluated', ha='center')
+            ax.axis('off')
+            Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+            fig.savefig(save_path, dpi=300, bbox_inches='tight')
+            plt.close(fig)
+        return
+
+    categories = list(material_metrics)
+    correct = [material_metrics[name].get('correct', 0) for name in categories]
+    uncertain = [material_metrics[name].get('uncertain', 0) for name in categories]
+    tested = [material_metrics[name].get('tested', 0) for name in categories]
+    incorrect = [
+        max(tested[index] - correct[index] - uncertain[index], 0)
+        for index in range(len(categories))
+    ]
+
+    fig, ax = plt.subplots(figsize=(max(8, len(categories) * 2), 5))
+    ax.bar(categories, correct, label='Correct decisive', color='#4c9f70')
+    ax.bar(categories, incorrect, bottom=correct, label='Incorrect decisive', color='#d95f59')
+    ax.bar(
+        categories,
+        uncertain,
+        bottom=np.asarray(correct) + np.asarray(incorrect),
+        label='Uncertain',
+        color='#e6b655',
+    )
+    ax.set_ylabel('YOLO-positive images')
+    ax.set_title('Material Verdict Coverage and Correctness', fontweight='bold')
+    ax.legend()
+    ax.grid(True, alpha=0.25, axis='y')
+    fig.tight_layout()
+
+    if save_path:
+        Path(save_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(save_path, dpi=300, bbox_inches='tight')
+        plt.close(fig)
+        logger.info(f'Saved material verdict plot to {save_path}')
     else:
         plt.show()
 

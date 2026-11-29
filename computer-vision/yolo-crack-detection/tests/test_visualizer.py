@@ -175,6 +175,22 @@ class PlotClassDistributionTests(unittest.TestCase):
         finally:
             Path(path).unlink(missing_ok=True)
 
+    def test_plots_nested_split_and_material_distribution(self):
+        from src.utils.visualizer import plot_class_distribution
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / 'plots' / 'class_distribution.png'
+            plot_class_distribution(
+                {
+                    'train': {'crack': 12, 'no_crack': 12},
+                    'val': {'crack': 3, 'no_crack': 3},
+                    'material_test': {'concrete_crack': 4, 'wood_crack': 2},
+                    'total': 30,
+                },
+                save_path=path,
+            )
+            self.assertGreater(path.stat().st_size, 0)
+
     def test_empty_class_counts(self):
         from src.utils.visualizer import plot_class_distribution
 

@@ -4,7 +4,7 @@
 Материал определяет алгоритмический слой (отдельно).
 
 Usage:
-    python evaluate.py --model outputs/yolo_crack_detection/weights/best.pt
+    python evaluate.py --model outputs/<run>/best_model.pt --dataset data/material_eval
 
     Показывает Recall по каждому материалу:
     - Concrete: насколько хорошо находит трещины на бетоне
@@ -13,7 +13,10 @@ Usage:
 """
 
 import argparse
+import csv
+import json
 import sys
+from datetime import datetime
 from pathlib import Path
 
 # Add project root to PYTHONPATH
@@ -26,7 +29,234 @@ from src.utils.logging_setup import get_logger, shutdown_logging
 logger = get_logger(__name__)
 
 
-def evaluate_model(model_path, dataset_root):
+def _prediction_class_name(prediction):
+    class_index = int(prediction.probs.top1)
+    class_names = prediction.names
+    if isinstance(class_names, dict):
+        class_name = class_names.get(class_index)
+    else:
+        class_name = class_names[class_index]
+    if class_name not in {'crack', 'no_crack'}:
+        raise ValueError(f'Unexpected classifier class at index {class_index}: {class_name}')
+    return class_name
+
+
+def _material_target(category):
+    normalized = category.lower()
+    if 'no_crack' in normalized or 'no-crack' in normalized:
+        return None
+    if 'concrete' in normalized and 'crack' in normalized:
+        return 'concrete_like'
+    if 'wood' in normalized and 'crack' in normalized:
+        return 'non_concrete_like'
+    return None
+
+
+def _prediction_probabilities(prediction):
+    import numpy as np
+
+    probabilities = prediction.probs.data
+    if hasattr(probabilities, 'detach'):
+        probabilities = probabilities.detach().cpu().numpy()
+    probabilities = np.asarray(probabilities).reshape(-1)
+    class_names = prediction.names
+    if not isinstance(class_names, dict):
+        class_names = dict(enumerate(class_names))
+    return {
+        class_names[index]: float(probability)
+        for index, probability in enumerate(probabilities)
+        if index in class_names
+    }
+
+
+def _metrics_from_counts(tp, fp, tn, fn):
+    total = tp + fp + tn + fn
+    return {
+        'tp': tp,
+        'fp': fp,
+        'tn': tn,
+        'fn': fn,
+        'total': total,
+        'positive_support': tp + fn,
+        'negative_support': tn + fp,
+        'recall': tp / (tp + fn) if tp + fn else 0.0,
+        'precision': tp / (tp + fp) if tp + fp else 0.0,
+        'specificity': tn / (tn + fp) if tn + fp else 0.0,
+        'accuracy': (tp + tn) / total if total else 0.0,
+    }
+
+
+def _run_output_root(model_path, default_root=None):
+    model_path = Path(model_path).resolve()
+    for parent in model_path.parents:
+        if (parent / 'run_manifest.json').exists():
+            return parent
+    return Path(default_root) if default_root is not None else model_path.parent
+
+
+def _save_evaluation_artifacts(
+    output_dir,
+    model_path,
+    dataset_root,
+    category_metrics,
+    overall_metrics,
+    material_metrics,
+    material_overall,
+    pipeline_metrics,
+    predictions,
+    evaluation_settings,
+):
+    from src.utils.metrics import plot_confusion_matrix
+    from src.utils.visualizer import plot_evaluation_metrics, plot_material_verdicts
+
+    output_dir = Path(output_dir)
+    plots_dir = output_dir / 'plots'
+    plots_dir.mkdir(parents=True, exist_ok=True)
+
+    report_data = {
+        'evaluated_at': datetime.now().isoformat(),
+        'model': str(Path(model_path).resolve()),
+        'dataset': str(Path(dataset_root).resolve()),
+        'settings': evaluation_settings,
+        'categories': category_metrics,
+        'overall_yolo': overall_metrics,
+        'material_verdicts': material_overall,
+        'material_by_category': material_metrics,
+        'final_concrete_crack_pipeline': pipeline_metrics,
+    }
+    metrics_path = output_dir / 'evaluation_metrics.json'
+    metrics_path.write_text(
+        json.dumps(report_data, indent=2, ensure_ascii=False) + '\n',
+        encoding='utf-8',
+    )
+
+    prediction_path = output_dir / 'predictions.csv'
+    fields = (
+        'image',
+        'category',
+        'ground_truth',
+        'prediction',
+        'crack_probability',
+        'confidence',
+        'material_verdict',
+        'mechanics_verified',
+        'final_concrete_crack',
+    )
+    with prediction_path.open('w', encoding='utf-8', newline='') as file:
+        writer = csv.DictWriter(file, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(predictions)
+
+    yolo_cm = [
+        [overall_metrics['tn'], overall_metrics['fp']],
+        [overall_metrics['fn'], overall_metrics['tp']],
+    ]
+    pipeline_cm = [
+        [pipeline_metrics['tn'], pipeline_metrics['fp']],
+        [pipeline_metrics['fn'], pipeline_metrics['tp']],
+    ]
+    plot_confusion_matrix(
+        yolo_cm,
+        class_names=('no_crack', 'crack'),
+        save_path=plots_dir / 'yolo_confusion_matrix.png',
+    )
+    plot_confusion_matrix(
+        pipeline_cm,
+        class_names=('not_concrete_crack', 'concrete_crack'),
+        save_path=plots_dir / 'pipeline_confusion_matrix.png',
+    )
+    plot_evaluation_metrics(
+        category_metrics,
+        save_path=plots_dir / 'yolo_metrics_by_category.png',
+    )
+    plot_material_verdicts(
+        material_metrics,
+        save_path=plots_dir / 'material_verdicts.png',
+    )
+
+    material_summary = [
+        '| Material category | YOLO-positive | Decisive coverage | Uncertain | Decisive accuracy |',
+        '|---|---:|---:|---:|---:|',
+    ]
+    for category, values in sorted(material_metrics.items()):
+        material_summary.append(
+            f'| {category} | {values["tested"]} | {values["coverage"]:.1%} '
+            f'| {values["uncertain"]} ({values["uncertain_rate"]:.1%}) '
+            f'| {values["decisive_accuracy"]:.1%} |'
+        )
+
+    report_lines = [
+        '# Crack Detection Evaluation',
+        '',
+        f'- Evaluated: {report_data["evaluated_at"]}',
+        f'- Model: `{report_data["model"]}`',
+        f'- Dataset: `{report_data["dataset"]}`',
+        f'- Prediction settings: `{json.dumps(evaluation_settings, ensure_ascii=False)}`',
+        '',
+        '## YOLO crack classification',
+        '',
+        'All classification metrics use `crack` as the positive class; `—` marks a metric '
+        'without support in that category.',
+        '',
+        '| Category | Images | Recall | Precision | Specificity | Accuracy |',
+        '|---|---:|---:|---:|---:|---:|',
+    ]
+    for category, values in sorted(category_metrics.items()):
+        recall = f'{values["recall"]:.1%}' if values['positive_support'] else '—'
+        specificity = (
+            f'{values["specificity"]:.1%}' if values['negative_support'] else '—'
+        )
+        report_lines.append(
+            f'| {category} | {values["total"]} | {recall} '
+            f'| {values["precision"]:.1%} | {specificity} '
+            f'| {values["accuracy"]:.1%} |'
+        )
+    report_lines.extend(
+        [
+            f'| **Overall** | {overall_metrics["total"]} | {overall_metrics["recall"]:.1%} '
+            f'| {overall_metrics["precision"]:.1%} | {overall_metrics["specificity"]:.1%} '
+            f'| {overall_metrics["accuracy"]:.1%} |',
+            '',
+            '![YOLO confusion matrix](plots/yolo_confusion_matrix.png)',
+            '',
+            '![YOLO metrics by category](plots/yolo_metrics_by_category.png)',
+            '',
+            '## Material decision layer',
+            '',
+            *material_summary,
+            '',
+            'Decisive accuracy is computed only over non-uncertain material verdicts. '
+            'Coverage and uncertainty rate use YOLO-positive images as the denominator.',
+            '',
+            f'- Overall decisive accuracy: {material_overall["decisive_accuracy"]:.1%}',
+            f'- Overall decisive coverage: {material_overall["coverage"]:.1%}',
+            f'- Overall uncertain rate: {material_overall["uncertain_rate"]:.1%}',
+            '',
+            '![Material verdicts](plots/material_verdicts.png)',
+            '',
+            '## End-to-end concrete-crack decision',
+            '',
+            f'- TP / FP / TN / FN: {pipeline_metrics["tp"]} / {pipeline_metrics["fp"]} / '
+            f'{pipeline_metrics["tn"]} / {pipeline_metrics["fn"]}',
+            f'- Recall: {pipeline_metrics["recall"]:.1%}',
+            f'- Specificity: {pipeline_metrics["specificity"]:.1%}',
+            f'- Accuracy: {pipeline_metrics["accuracy"]:.1%}',
+            '',
+            '![End-to-end confusion matrix](plots/pipeline_confusion_matrix.png)',
+            '',
+            'The mechanics anisotropy threshold was adjusted after inspecting this holdout in '
+            'the prior experiment. Treat these material-layer results as exploratory, not as an '
+            'independent final estimate.',
+        ]
+    )
+    (output_dir / 'evaluation_report.md').write_text(
+        '\n'.join(report_lines) + '\n',
+        encoding='utf-8',
+    )
+    logger.info(f'Evaluation report saved to {output_dir}')
+
+
+def evaluate_model(model_path, dataset_root, output_dir=None):
     """Run evaluation on test categories.
 
     Metrics per material:
@@ -35,172 +265,209 @@ def evaluate_model(model_path, dataset_root):
     """
     try:
         from ultralytics import YOLO
+        from src.utils.config import Config
+        from src.utils.crack_mechanics_validator import ConcreteCrackMechanicsValidator
     except ImportError:
-        logger.error('ultralytics is required for evaluation')
-        return
+        logger.error('ultralytics and project inference dependencies are required for evaluation')
+        raise
 
     logger.info(f'Loading model: {model_path}')
     model = YOLO(str(model_path))
-
-    test_dir = Path(dataset_root) / 'test'
-    if not test_dir.exists():
-        logger.error(f'Test directory not found: {test_dir}')
-        logger.info('Create data/dataset/test/{category}/ for each material')
-        return
-
-    categories = [d.name for d in test_dir.iterdir() if d.is_dir()]
-    if not categories:
-        logger.error(f'No categories found in {test_dir}')
-        return
-
-    logger.info(f'Categories found: {categories}')
-    logger.info(
-        f'\n{"="*70}\n'
-        f'NEURAL NETWORK EVALUATION\n'
-        f'(Crack Detection Only — Material Classification is Separate)\n'
-        f'{"="*70}\n'
+    config = Config()
+    run_root = _run_output_root(model_path, config.OUTPUTS_PATH)
+    manifest_path = run_root / 'run_manifest.json'
+    if manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        mechanics = manifest.get('mechanics', {})
+        config.MIN_SUBSTRATE_ENTROPY = mechanics.get(
+            'min_substrate_entropy', config.MIN_SUBSTRATE_ENTROPY
+        )
+        config.MIN_GABOR_ENERGY = mechanics.get(
+            'min_gabor_energy', config.MIN_GABOR_ENERGY
+        )
+        config.MAX_DIRECTIONAL_ANISOTROPY = mechanics.get(
+            'max_directional_anisotropy', config.MAX_DIRECTIONAL_ANISOTROPY
+        )
+    mechanics_validator = ConcreteCrackMechanicsValidator(
+        min_substrate_entropy=config.MIN_SUBSTRATE_ENTROPY,
+        min_gabor_energy=config.MIN_GABOR_ENERGY,
+        max_directional_anisotropy=config.MAX_DIRECTIONAL_ANISOTROPY,
     )
 
-    # Results storage
-    all_results = {}
+    test_dir = Path(dataset_root) / 'test'
+    if not test_dir.is_dir():
+        raise FileNotFoundError(f'Test directory not found: {test_dir}')
 
-    for category in sorted(categories):
-        cat_path = test_dir / category
-        images = list(cat_path.glob('*'))
-        images = [f for f in images if f.suffix.lower() in ['.jpg', '.png', '.jpeg']]
+    categories = sorted(path for path in test_dir.iterdir() if path.is_dir())
+    if not categories:
+        raise ValueError(f'No test categories found in {test_dir}')
 
-        if not images:
-            logger.warning(f'No images in {cat_path}, skipping')
+    category_metrics = {}
+    material_metrics_by_category = {}
+    predictions_csv = []
+    pipeline_counts = {'tp': 0, 'fp': 0, 'tn': 0, 'fn': 0}
+    for category_dir in categories:
+        category = category_dir.name
+        image_paths = sorted(
+            path
+            for path in category_dir.iterdir()
+            if path.is_file() and path.suffix.lower() in {'.jpg', '.jpeg', '.png'}
+        )
+        if not image_paths:
+            logger.warning(f'No supported images in {category_dir}; skipping')
             continue
 
-        # Ground truth label
         is_crack_category = 'crack' in category.lower() and 'no' not in category.lower()
-        gt_label = 'crack' if is_crack_category else 'no_crack'
+        is_concrete_crack = _material_target(category) == 'concrete_like'
+        expected_material = _material_target(category)
+        ground_truth = 'crack' if is_crack_category else 'no_crack'
+        counts = {'tp': 0, 'fp': 0, 'tn': 0, 'fn': 0}
+        material_counts = {
+            'expected': expected_material,
+            'tested': 0,
+            'correct': 0,
+            'uncertain': 0,
+            'concrete_like': 0,
+            'non_concrete_like': 0,
+        }
 
-        logger.info(f'\n{"─"*70}')
-        logger.info(f'Material: {category}')
-        logger.info(f'Ground truth: {"CRACK" if is_crack_category else "NO CRACK"}')
-        logger.info(f'Images: {len(images)}')
-        logger.info(f'{"─"*70}')
-
-        # Run inference
-        predictions = model.predict(
-            source=str(images),
+        for prediction in model.predict(
+            source=str(category_dir),
             conf=0.5,
             verbose=False,
             imgsz=416,
-        )
-
-        # Calculate metrics
-        tp = 0  # True Positive: crack exists, predicted crack
-        fp = 0  # False Positive: no crack, predicted crack
-        tn = 0  # True Negative: no crack, predicted no_crack
-        fn = 0  # False Negative: crack exists, predicted no_crack
-
-        for i, pred in enumerate(predictions):
-            probs = pred.probs
-            if probs is None:
-                continue
-
-            pred_label = 'crack' if probs.top1 == 1 else 'no_crack'
-
-            if is_crack_category:
-                if pred_label == 'crack':
-                    tp += 1
-                    status = '✅'
-                else:
-                    fn += 1
-                    status = '❌ MISSED'
-            else:
-                if pred_label == 'no_crack':
-                    tn += 1
-                    status = '✅'
-                else:
-                    fp += 1
-                    status = '❌ FALSE'
-
-            if i < 3:  # Show first 3 examples
-                img_name = Path(pred.orig_path).stem
-                logger.info(
-                    f'  {status} {img_name}: pred={pred_label}, '
-                    f'gt={gt_label}'
+            batch=4,
+            stream=True,
+        ):
+            if prediction.probs is None:
+                raise ValueError(
+                    f'Model produced no classification probabilities for {prediction.path}'
                 )
+            predicted_class = _prediction_class_name(prediction)
+            probabilities = _prediction_probabilities(prediction)
+            crack_probability = probabilities.get('crack')
+            if crack_probability is None:
+                raise ValueError(f'Model probabilities do not include crack for {prediction.path}')
+            confidence = max(probabilities.values())
 
-        # Calculate metrics
-        recall = tp / (tp + fn) if (tp + fn) > 0 else 0  # Sensitivity
-        precision = tp / (tp + fp) if (tp + fp) > 0 else 0
-        specificity = tn / (tn + fp) if (tn + fp) > 0 else 0
-        accuracy = (tp + tn) / (tp + tn + fp + fn) if (tp + tn + fp + fn) > 0 else 0
+            mechanics_result = None
+            verdict = 'not_evaluated'
+            if predicted_class == 'crack':
+                image = prediction.orig_img
+                if image is None:
+                    raise ValueError(f'Missing original image for prediction in {prediction.path}')
+                candidate_mask = mechanics_validator.extract_candidate_mask(image)
+                mechanics_result = mechanics_validator.evaluate(image, candidate_mask)
+                verdict = mechanics_result['material_verdict']
+                if expected_material is not None:
+                    material_counts['tested'] += 1
+                    material_counts[verdict] += 1
+                    if verdict == expected_material:
+                        material_counts['correct'] += 1
 
-        all_results[category] = {
-            'tp': tp, 'fp': fp, 'tn': tn, 'fn': fn,
-            'recall': recall, 'precision': precision,
-            'specificity': specificity, 'accuracy': accuracy,
-            'total': tp + fp + tn + fn,
-        }
+            final_prediction = bool(mechanics_result and mechanics_result['verified'])
+            if is_concrete_crack:
+                pipeline_counts['tp' if final_prediction else 'fn'] += 1
+            else:
+                pipeline_counts['fp' if final_prediction else 'tn'] += 1
 
-        logger.info(f'\n  METRICS:')
-        logger.info(f'    Recall (crack detection):    {recall:.2%}  '
-                    f'({tp}/{tp + fn} трещин найдено)')
-        logger.info(f'    Precision (positive):        {precision:.2%}  '
-                    f'({tp} из {tp + fp} предсказаний верно)')
-        logger.info(f'    Specificity (no_crack):      {specificity:.2%}  '
-                    f'({tn}/{tn + fp} без трещин верно)')
-        logger.info(f'    Accuracy:                    {accuracy:.2%}')
+            if is_crack_category and predicted_class == 'crack':
+                counts['tp'] += 1
+            elif is_crack_category:
+                counts['fn'] += 1
+            elif predicted_class == 'crack':
+                counts['fp'] += 1
+            else:
+                counts['tn'] += 1
 
-        if not is_crack_category:
-            logger.info(f'    (Для no_crack важнее Specificity — не ложные срабатывания)')
-        else:
-            logger.info(f'    (Для crack важнее Recall — не пропускать трещины)')
+            predictions_csv.append(
+                {
+                    'image': Path(prediction.path).name,
+                    'category': category,
+                    'ground_truth': ground_truth,
+                    'prediction': predicted_class,
+                    'crack_probability': crack_probability,
+                    'confidence': confidence,
+                    'material_verdict': verdict,
+                    'mechanics_verified': (
+                        bool(mechanics_result['verified']) if mechanics_result else ''
+                    ),
+                    'final_concrete_crack': final_prediction,
+                }
+            )
 
-    # Summary table
-    logger.info(f'\n{"="*70}')
-    logger.info('SUMMARY — NEURAL NETWORK (CRACK DETECTION ONLY)')
-    logger.info(f'{"="*70}')
-    logger.info(
-        f'{"Material":<20} {"Recall":<10} {"Precision":<10} '
-        f'{"Specificity":<12} {"Accuracy"}'
+        category_metrics[category] = _metrics_from_counts(**counts)
+        if expected_material is not None:
+            decisive = material_counts['tested'] - material_counts['uncertain']
+            material_counts.update(
+                {
+                    'coverage': decisive / material_counts['tested']
+                    if material_counts['tested'] else 0.0,
+                    'uncertain_rate': material_counts['uncertain'] / material_counts['tested']
+                    if material_counts['tested'] else 0.0,
+                    'decisive_accuracy': material_counts['correct'] / decisive
+                    if decisive else 0.0,
+                }
+            )
+            material_metrics_by_category[category] = material_counts
+
+    if not predictions_csv:
+        raise ValueError(f'No supported images were evaluated in {test_dir}')
+
+    overall_counts = {
+        key: sum(values[key] for values in category_metrics.values())
+        for key in ('tp', 'fp', 'tn', 'fn')
+    }
+    overall_metrics = _metrics_from_counts(**overall_counts)
+    material_totals = {
+        key: sum(values[key] for values in material_metrics_by_category.values())
+        for key in ('tested', 'correct', 'uncertain', 'concrete_like', 'non_concrete_like')
+    }
+    material_decisive = material_totals['tested'] - material_totals['uncertain']
+    material_overall = {
+        **material_totals,
+        'coverage': material_decisive / material_totals['tested']
+        if material_totals['tested'] else 0.0,
+        'uncertain_rate': material_totals['uncertain'] / material_totals['tested']
+        if material_totals['tested'] else 0.0,
+        'decisive_accuracy': material_totals['correct'] / material_decisive
+        if material_decisive else 0.0,
+    }
+    pipeline_metrics = _metrics_from_counts(**pipeline_counts)
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+    output_dir = Path(output_dir) if output_dir else (
+        run_root / f'evaluation_{timestamp}'
     )
-    logger.info(f'{"─"*70}')
-
-    for cat, m in sorted(all_results.items()):
-        logger.info(
-            f'{cat:<20} {m["recall"]:<10.2%} {m["precision"]:<10.2%} '
-            f'{m["specificity"]:<12.2%} {m["accuracy"]:.2%}'
-        )
-
-    # Overall
-    total_tp = sum(m['tp'] for m in all_results.values())
-    total_fn = sum(m['fn'] for m in all_results.values())
-    total_tn = sum(m['tn'] for m in all_results.values())
-    total_fp = sum(m['fp'] for m in all_results.values())
-
-    overall_recall = total_tp / (total_tp + total_fn) if (total_tp + total_fn) > 0 else 0
-    overall_accuracy = (total_tp + total_tn) / (total_tp + total_tn + total_fp + total_fn)
-
-    logger.info(f'{"─"*70}')
-    logger.info(
-        f'{"OVERALL":<20} {overall_recall:<10.2%} '
-        f'{(total_tp / (total_tp + total_fp)) if (total_tp + total_fp) > 0 else 0:<10.2%} '
-        f'{(total_tn / (total_tn + total_fp)) if (total_tn + total_fp) > 0 else 0:<12.2%} '
-        f'{overall_accuracy:.2%}'
+    evaluation_settings = {
+        'confidence_threshold': 0.5,
+        'image_size': 416,
+        'batch_size': 4,
+        'mechanics': {
+            'min_substrate_entropy': config.MIN_SUBSTRATE_ENTROPY,
+            'min_gabor_energy': config.MIN_GABOR_ENERGY,
+            'max_directional_anisotropy': config.MAX_DIRECTIONAL_ANISOTROPY,
+        },
+    }
+    _save_evaluation_artifacts(
+        output_dir=output_dir,
+        model_path=model_path,
+        dataset_root=dataset_root,
+        category_metrics=category_metrics,
+        overall_metrics=overall_metrics,
+        material_metrics=material_metrics_by_category,
+        material_overall=material_overall,
+        pipeline_metrics=pipeline_metrics,
+        predictions=predictions_csv,
+        evaluation_settings=evaluation_settings,
     )
 
-    # Interpretation
-    logger.info(f'\n{"="*70}')
-    logger.info('INTERPRETATION')
-    logger.info(f'{"="*70}')
     logger.info(
-        f'Neural network detects cracks (crack vs no_crack).\n'
-        f'Material classification (concrete/wood/metal) is handled by\n'
-        f'a separate algorithmic layer.\n\n'
-        f'Key metrics:\n'
-        f'  • Recall > 90% = neural network finds most cracks\n'
-        f'  • Low Recall on wood = model needs more wood training data\n'
-        f'  • Specificity > 95% = few false positives on clean surfaces'
+        f'Evaluation summary: YOLO recall={overall_metrics["recall"]:.2%}, '
+        f'pipeline recall={pipeline_metrics["recall"]:.2%}, '
+        f'material decisive accuracy={material_overall["decisive_accuracy"]:.2%}, '
+        f'uncertain rate={material_overall["uncertain_rate"]:.2%}'
     )
-
-    return all_results
+    return category_metrics
 
 
 def main():
@@ -219,15 +486,22 @@ def main():
         default=str(_project_root / 'data' / 'dataset'),
         help='Path to dataset directory (default: data/dataset)',
     )
+    parser.add_argument(
+        '--output-dir',
+        type=str,
+        default=None,
+        help='Directory for evaluation report files (default: timestamped folder beside run)',
+    )
     args = parser.parse_args()
 
     model_path = Path(args.model)
     if not model_path.exists():
-        logger.error(f'Model not found: {model_path}')
-        return
+        raise FileNotFoundError(f'Model not found: {model_path}')
 
-    evaluate_model(args.model, args.dataset)
-    shutdown_logging()
+    try:
+        evaluate_model(args.model, args.dataset, output_dir=args.output_dir)
+    finally:
+        shutdown_logging()
 
 
 if __name__ == '__main__':
